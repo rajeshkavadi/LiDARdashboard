@@ -383,3 +383,122 @@ Verified:
   (`mid360_frame`), odometry locked `/avia/livox/lidar` then switched to the
   preferred `/mid360/livox/lidar`, 99 frames in 10 s, map 351k points.
 - `python2 -m py_compile` and `bash -n` clean on every touched file.
+
+---
+
+# 2026-11-29 — multi-clip replay: LiDAR "spirals upward", map looks like voxels
+
+## Reported symptom
+
+Replaying several 10 s bags/folder clips one after another: the first clip is
+fine, then the LiDAR cloud **spirals upward** and the accumulated point cloud
+turns blocky, "like a voxel". The user asked whether this is a FAST-LIO2 defect
+and whether switching the SLAM backend would fix it.
+
+## Short answer
+
+**No — this is not a FAST-LIO2 bug, and upgrading, rebuilding or replacing it
+will not fix it.** FAST-LIO2 (and Point-LIO, LIO-SAM, DLIO, anything tightly
+coupled to the IMU) requires a *continuous, monotonic* sensor timeline. The
+clips are being replayed in a way that breaks that timeline. The bundled ICP
+backend would look less catastrophic here, but that only hides the problem.
+
+## Mechanism
+
+FAST-LIO2 pre-integrates IMU samples between lidar scans and propagates
+gravity/velocity over that interval. Two replay patterns break it:
+
+1. **Clip-by-clip playback, or `--follow`, with a dead time at the seam.**
+   Each boundary is a publisher gap, and for recordings made by the *old*
+   per-segment recorder it is also ~1.7 s of motion that was never written to
+   disk. FAST-LIO2 must propagate over that hole using stale IMU rates: the EKF
+   covariance blows up, the attitude/gravity estimate tilts, and every
+   subsequent scan is registered at a growing offset. Hence "fine for clip 1,
+   wrong from clip 2 onwards".
+2. **Looping (`BAG_LOOP=--loop`).** `rosbag play` restarts the bag, so header
+   stamps jump *backwards* by the whole session length. FAST-LIO2 handles an
+   IMU loop-back by clearing its IMU buffer but **does not reset its state**;
+   the next scan is propagated with a negative dt, the `-g` term integrates the
+   wrong way, and the trajectory corkscrews upward — exactly "after the first
+   pass it spirals".
+
+Both are timeline bugs, not estimator bugs. The state that diverges is never
+recovered, even if the map/exporter is restarted: `slam_web_bridge` resetting
+its session only clears the web map and DEM. FAST-LIO2's ikd-tree and EKF state
+survive, so the output keeps being wrong. Only restarting `laserMapping`
+clears it.
+
+The "voxel" look is downstream and not a rendering mode: the exporter
+voxelises the registered cloud (`voxel_size` 0.15 m, 20 m tiles), so once scans
+pile up at divergent poses the map becomes blocky clusters and the LIVE cloud's
+registered points look faceted.
+
+## What the repo already does about it
+
+`tools/stitch_clips.py` merges clips into **one bag on a single increasing
+timeline**: the same offset is added to `header.stamp`, the Livox `timebase`,
+and the float64 per-point `timestamp`, and the inter-clip dead time is replaced
+by a 20 ms seam. That is the default for a finished folder:
+
+```bash
+./scripts/start_all.sh --file ~/sensor_recording/2026-11-27
+```
+
+which should log `one continuous timeline (no clip boundaries, no dead time)`.
+So a spiral means one of these is true:
+
+- `BAG_STITCH=0` (clip-by-clip) was used, or `--follow` was selected —
+  `play_bag.sh` auto-selects follow mode when a clip's mtime is younger than
+  `LIDAR_FOLLOW_WINDOW` (default 120 s), which is easy to trigger on a freshly
+  copied folder;
+- the clips came from the **old** per-segment recorder, so even stitched there
+  is missing motion at the seam (the stitch log shows
+  `dead time 1.68 s -> 0.02 s`). Stitching then removes the *dead time* but not
+  the *missing motion*: expect a positional jump at the seam, not a spiral.
+  Re-record with the current `recording_scripts/record_sensors.sh`, which uses
+  one `rosbag record --split` session and has ~5 ms seams;
+- `BAG_LOOP=--loop` was used while FAST-LIO2 stayed alive.
+
+Check seam quality without starting the dashboard:
+
+```bash
+BAG_STITCH_FORCE=1 ./scripts/start_all.sh --file <clipdir>   # read the log
+python2 tools/stitch_clips.py --force <clipdir>/*.bag         # or run directly
+```
+
+Every clip should report a dead time of ~0.00x s.
+
+## Recommended procedure
+
+1. Replay a finished folder in the default **stitched** mode. Never
+   `BAG_STITCH=0` for old recordings.
+2. **Do not use `BAG_LOOP` with a stateful SLAM backend.** To loop, run with
+   `NO_SLAM=1`, or restart `laserMapping` for each pass. Restarting only the
+   exporter is not enough.
+3. In `--follow` mode (live uploads), only use clips from the new split
+   recorder; otherwise FAST-LIO2 must be restarted at each boundary.
+
+Diagnostics if it still misbehaves: `rosbag info` each clip for start/end
+stamps, watch `/Odometry` z growing steadily, and check the FAST-LIO2 console
+for time-sync / IMU-gap warnings.
+
+## Backend comparison
+
+- **Upgrading/replacing FAST-LIO2: no effect.** Any IMU-coupled backend fails at
+  a time discontinuity.
+- **`SLAM_BACKEND=builtin` would stop the spiral.** `slam_core` uses the IMU
+  only as a per-scan gyro prior for deskew (0.2 s lookback) and runs
+  scan-to-map ICP from the last pose, so a gap becomes a position jump instead
+  of a gravity integration blow-up. That is masking the timeline problem, and
+  you keep the existing limits (drift, no loop closure).
+
+## Open items (not implemented)
+
+- `play_bag.sh` / `start_all.sh` print no warning when `BAG_LOOP` is set while
+  a stateful SLAM backend runs; `README.md` advertises looping a stitched
+  session without that caveat.
+- Follow mode does not restart FAST-LIO2 at clip boundaries.
+- There is no tool that validates a clip set or merged bag for monotonic
+  stamps and reports seam gaps.
+- `slam_ws/src/FAST_LIO/` is empty in this checkout (it was built on the
+  office machine), so the exact FAST_LIO log lines could not be confirmed here.

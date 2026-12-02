@@ -502,3 +502,114 @@ for time-sync / IMU-gap warnings.
   stamps and reports seam gaps.
 - `slam_ws/src/FAST_LIO/` is empty in this checkout (it was built on the
   office machine), so the exact FAST_LIO log lines could not be confirmed here.
+
+---
+
+# 2026-12-02 — backend Q&A: robot_localization, LIO-SAM, FAST-LIO, CuPy
+
+Analysis only (no code changed). Answers to "can we use X here / which backend
+is best", grounded in this checkout rather than in general.
+
+## Verified scenario facts
+
+| Fact | Value | Consequence |
+| --- | --- | --- |
+| ROS | `melodic`, Ubuntu 18.04.6 | C++ backends must target Melodic/PCL 1.8 |
+| Python | 2.7 for all ROS nodes, numpy **1.13.3** | no modern GPU stack |
+| LiDAR / IMU | `/mid360/livox/lidar` + `/mid360/livox/imu`, 10 Hz | single 360° sensor is enough for FAST-LIO2 |
+| IMU axes | **6** — `orientation` is `(0,0,0,0)`, `orientation_covariance[0] = 0.0` | 9-axis backends must be reconfigured or reject it |
+| GNSS | `/gnss_pose` present but **static** (~1e-7 m/msg) | no global correction, no `navsat_transform`, no ground truth |
+| GPU | none (`nvidia-smi` not found) | GPU acceleration is not an option |
+| Bag length | `OutdoorRoad_cut1.bag`, 45.3 s, 29,815 msgs | no revisit → loop closure untestable |
+| `cupy` | referenced nowhere in the repo | would be a new dependency, not existing usage |
+
+## `robot_localization`
+
+EKF/UKF **sensor-fusion** package only. It fuses existing pose/velocity/IMU
+estimates into one smooth `nav_msgs/Odometry` + TF; it does **not** do scan
+matching, mapping or loop closure, so it cannot fix drift. On this bag its
+usual killer feature (GNSS + `navsat_transform`) is dead because `/gnss_pose`
+is static.
+
+Verdict: usable only as a *downstream* layer, e.g. fuse FAST-LIO2's `/Odometry`
+with the Mid-360 gyro to smooth orientation and publish TF. With a 6-axis IMU
+the IMU input must be configured `imu0_config` with orientation/yaw-absolute
+flags cleared (`vyaw` + accel only, `_differential` for roll/pitch), otherwise
+it double-counts orientation. No wiring exists today, but it needs no code:
+`slam_web_bridge.py` line 66 already lists `/odometry/filtered` as an odometry
+candidate, so a `robot_localization` node publishing that topic is picked up
+automatically.
+
+## LIO-SAM
+
+Technically drop-in (`/lio_sam/mapping/odometry` and
+`/lio_sam/mapping/cloud_registered` are already candidates at lines 63 and 68),
+but a poor fit:
+
+- requires a **9-axis IMU** (it builds an IMU preintegration factor with
+  orientation, and its `imuPreintegration` node pulls `/imu/data` with
+  orientation); this bag has a 6-axis IMU, so the IMU factor is either dropped
+  or degraded to yaw from raw gyro;
+- its value is **loop closure + GPS factor** — with a static GNSS and a 45 s
+  never-revisited path there is nothing for either to close;
+- heaviest build of the group on Melodic (GTSAM + `utility.h` PCL fork).
+
+Verdict: **no** — all cost, none of the benefit here.
+
+## FAST-LIO family — naming, because the names are confusing
+
+| Name | What it is | Status here |
+| --- | --- | --- |
+| FAST-LIO **v1** | feature extraction + iterated EKF on features | obsolete, don't use |
+| **FAST-LIO2** (repo `fast_lio`, node `laserMapping`) | direct registration of **raw** points into an **ikd-Tree**, ESIKF, `r3live`-era; needs only gyro+accel | the right backend; already referenced by `mid360_slam_web.launch:32` |
+| **FAST_LIO_SLAM** | FAST-LIO2 + SC-PGO (Scan Context loop closure) | same estimator plus a loop-closure layer; not a different algorithm |
+| Point-LIO | point-by-point update, handles aggressive motion / degenerate IMU | the alternative if motion is violent |
+
+FAST-LIO2 already appears integrated on paper: the launch file starts
+`pkg="fast_lio" type="fastlio_mapping" name="laserMapping"`, and the exporter
+already lists `/fast_lio/odometry`, `/point_lio/odometry`,
+`/dlio/odom_node/odom`. What is missing is only the **build**:
+`slam_ws/src/FAST_LIO/` is empty in this checkout (built on another machine).
+
+## Verdict
+
+1. **FAST-LIO2** for this scenario: 6-axis-IMU compatible, direct raw-point
+   registration suits the dense Mid-360 cloud, lowest latency of the viable
+   options, and the repo is already wired for it. **Point-LIO** if motion is
+   aggressive or the IMU is unreliable.
+2. **LIO-SAM: no** (9-axis IMU requirement, no loop/GNSS value on this data).
+3. **FAST-LIO1: no** (superseded). **FAST_LIO_SLAM** only if a longer,
+   revisiting dataset is recorded — its SC-PGO is what would actually reduce
+   drift.
+4. **Bundled `lidar_odometry.py`** stays the working default until FAST-LIO2 is
+   built here; it is correct but drifts (no loop closure).
+5. **`robot_localization`: optional add-on**, not a SLAM fix.
+6. **Don't swap algorithms to fix the 2026-11-29 spiral** — that is a
+   timeline/stitching bug (see that section), and every IMU-coupled backend
+   fails the same way at a time discontinuity.
+
+## CuPy
+
+`cupy` is NumPy's API on the GPU (same `ndarray` calls, memory lives in VRAM,
+kernels are compiled on first call). It is a *drop-in for array maths*, not a
+SLAM library.
+
+Not usable here, on four independent counts:
+
+1. **No GPU** on this machine (`nvidia-smi` not found) — CuPy would refuse at
+   import-time device selection.
+2. **Python 2.7** — CuPy dropped Python 2 after the 7.x series, and the ROS
+   nodes (`slam_core.py`, `lidar_odometry.py`) are Python 2.
+3. **The hot loop has no CuPy equivalent.** `slam_core` is dominated by
+   `scipy.spatial.cKDTree` nearest-neighbour queries (tree built at line 159)
+   and `np.linalg.svd` (Umeyama). CuPy has no `cKDTree`; the GPU route is
+   cuML/cuVS or a hand-written GPU voxel hash, i.e. a rewrite, not a port.
+4. **There is no bottleneck to remove.** The pipeline is sensor-bound: 10 Hz
+   live, and `tools/odometry_eval.py` already runs the 45 s bag at ~41.7 fps
+   (36.8 fps on the dense `demo1.bag` after decimation). Cheaper CPU wins
+   exist first: lower `target_points_per_frame`, coarser `voxel_size`, KD-tree
+   reuse, or OpenMP/PCL (`ndt_omp`-style) in a C++ node.
+
+If GPU acceleration is ever wanted, it belongs to the **DEM** side
+(`webapp/dem_service.py`, Python 3, grid-minimum + SMRF mask) on a machine
+with a GPU — not to the odometry node.

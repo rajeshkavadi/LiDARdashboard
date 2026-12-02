@@ -106,7 +106,7 @@ sudo apt install -y gpsd gpsd-clients
 
 ```bash
 cd /home/nvidia/sayooj/LiDARdashboard
-python3 -m pip install --user -r requirements.txt
+python3 -m pip install --user -r requirements.txt 
 ```
 
 Installs into `~/.local/lib/python3.6/site-packages` — no root, no venv. Pins are for Python 3.6 (Ubuntu 18.04): Flask 2.0.3 / Werkzeug 2.0.3 / flask-sock 0.7.0 / MarkupSafe 2.0.1. Three.js is vendored in `webapp/static/vendor/`, so no Node/npm is needed.

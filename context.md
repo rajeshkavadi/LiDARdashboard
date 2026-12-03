@@ -939,3 +939,64 @@ documented in README §13.7 for the FAST-LIO2 setup.
   (excluding `.git`, `context.md`, `build`, `devel`) returns nothing.
 - No live ROS run was performed for this revert; it restores exactly the
   previously documented and tested HEAD state.
+
+---
+
+# 2026-12-03 (later still) — dashboard reachable over the LAN
+
+## Why
+
+Until now the Flask backend bound `127.0.0.1`, so the dashboard could only be
+opened on the machine running it. Request: with the laptop and the Jetson Nano
+on the same network, opening `http://<machine-lan-ip>:5000` from the other
+machine must show the dashboard — either direction, no tunnel.
+
+## What changed
+
+- `webapp/app.py`
+  - `--host` default is now `0.0.0.0` (still overridable with
+    `LIDAR_WEB_HOST` / `--host`), so Flask listens on every interface.
+  - New `_lan_ip()` helper (UDP socket, no packets sent, falls back to
+    `gethostbyname`) used for the startup log and banner.
+  - `print_banner(port, host, tunnel)` gained a **NETWORK ACCESS** block with
+    the LAN URL. On a loopback-only bind it prints
+    `(loopback only; use --host 0.0.0.0)` instead.
+- `scripts/start_web.sh` — default `HOST=0.0.0.0`; prints both the local and
+  the LAN URL (`hostname -I`). `LIDAR_WEB_HOST=127.0.0.1` restores the old
+  local-only behaviour.
+- `scripts/start_all.sh` — after the existing local URL it prints
+  `dashboard: http://<lan-ip>:<port>/ (same LAN)`. Its readiness probe still
+  uses `127.0.0.1`, so startup checks are unchanged.
+- `README.md` — §5.0 documents the LAN URL and the new default bind.
+
+Nothing else moved: the ROS bridge ingest port (8765), the SLAM/map ingest port
+(8766) and the DEM worker connection all stay on loopback, and the Cloudflare
+tunnel still fronts `127.0.0.1:<port>`.
+
+## Security note
+
+Binding `0.0.0.0` exposes the dashboard to every device on the LAN. The
+`/internal/*` map-stream endpoints are guarded by `_local_request()` and still
+answer only loopback clients (verified: DEM still PATCHes over 127.0.0.1).
+There is no authentication on the public dashboard pages/WebSockets, so only
+use this on a trusted network.
+
+## Verified
+
+- `python3 -m py_compile webapp/app.py`, `bash -n` on `start_web.sh` and
+  `start_all.sh` — clean.
+- Live run on port 5099: `ss -tlnp` shows `0.0.0.0:5099`; `/api/status`
+  returns 200 from both `127.0.0.1` and the machine's LAN address
+  (`192.168.1.101` in this test); banner prints both URLs.
+- Not verified: an actual request from a second physical machine (no Jetson on
+  this network during the test), and no `ufw`/firewall check was performed.
+
+## If the other machine still cannot connect
+
+1. `sudo ufw status` — allow the port if a firewall is active:
+   `sudo ufw allow 5000/tcp`.
+2. Confirm both machines are on the same subnet (`ip addr` / `hostname -I`).
+3. Check `ss -tlnp | grep 5000` on the host shows `0.0.0.0:5000`, not
+   `127.0.0.1:5000`.
+4. On the Jetson, make sure the URL uses the *host's* IP, not `localhost`
+   (which always means the Jetson itself).

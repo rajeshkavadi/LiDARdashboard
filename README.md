@@ -42,7 +42,9 @@ It also starts `roscore` for you (and reuses one that is already running), so
 the manual `roscore` terminal below is only needed when starting components
 individually.
 Open the printed `https://<random>.trycloudflare.com` (or
-`http://127.0.0.1:5000` locally) and use the tabs:
+`http://127.0.0.1:5000` locally, or the printed
+`http://<lan-ip>:5000` from another device on the same network) and use the
+tabs:
 
 | Tab | Should show |
 |---|---|
@@ -446,8 +448,10 @@ cd ~/LiDARdashboard
 ./scripts/start_web.sh
 ```
 
-Defaults: HTTP + WebSocket on `127.0.0.1:5000`, ingest on `127.0.0.1:8765`.
-Environment overrides: `LIDAR_WEB_HOST`, `LIDAR_WEB_PORT`,
+Defaults: HTTP + WebSocket on `0.0.0.0:5000` (all interfaces, so other
+machines on the same LAN can open `http://<lan-ip>:5000`), ingest on
+`127.0.0.1:8765` (loopback only). Environment overrides: `LIDAR_WEB_HOST`
+(set it to `127.0.0.1` for local-only access), `LIDAR_WEB_PORT`,
 `LIDAR_INGEST_PORT`. Local dashboard: **http://localhost:5000**
 
 The dashboard works locally even with no ROS running and with the tunnel off.

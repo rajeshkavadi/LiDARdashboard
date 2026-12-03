@@ -297,6 +297,10 @@ fi
 
 echo
 echo "dashboard: http://127.0.0.1:${LIDAR_WEB_PORT:-5000}/"
+LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+if [ -n "$LAN_IP" ]; then
+  echo "dashboard: http://${LAN_IP}:${LIDAR_WEB_PORT:-5000}/  (same LAN)"
+fi
 if [ -n "$BAG_PID" ]; then
   if [ "$DIR_REQUESTED" = 1 ]; then
     echo "the clips play as one continuous run; everything stops at its end"

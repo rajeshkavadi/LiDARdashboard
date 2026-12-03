@@ -285,8 +285,26 @@ def api_dem_export_json():
 # --------------------------------------------------------------------------
 # Startup
 # --------------------------------------------------------------------------
-def print_banner(port, tunnel_manager):
+def _lan_ip():
+    """Best-effort LAN address; the socket is never connected to."""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except Exception:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except Exception:
+            return None
+    finally:
+        s.close()
+
+
+def print_banner(port, host, tunnel_manager):
     local = "http://127.0.0.1:%d" % port
+    lan_ip = _lan_ip()
+    network = "http://%s:%d" % (lan_ip, port) if lan_ip else "unavailable"
     status = tunnel_manager.status() if tunnel_manager is not None else {}
     if not status.get("enabled"):
         remote = "disabled"
@@ -305,6 +323,9 @@ def print_banner(port, tunnel_manager):
     print("LOCAL ACCESS:")
     print(local)
     print("")
+    print("NETWORK ACCESS (same LAN):" if host == "0.0.0.0" else "NETWORK ACCESS:")
+    print(network if host == "0.0.0.0" else "(loopback only; use --host 0.0.0.0)")
+    print("")
     print("REMOTE ACCESS:")
     print(remote)
     print("")
@@ -317,7 +338,7 @@ def print_banner(port, tunnel_manager):
 def main():
     global ingest, map_ingest, tunnel
     parser = argparse.ArgumentParser(description="LiDAR web dashboard")
-    parser.add_argument("--host", default=os.environ.get("LIDAR_WEB_HOST", "127.0.0.1"))
+    parser.add_argument("--host", default=os.environ.get("LIDAR_WEB_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("LIDAR_WEB_PORT", "5000")))
     parser.add_argument("--ingest-host", default="127.0.0.1")
     parser.add_argument("--ingest-port", type=int,
@@ -335,16 +356,22 @@ def main():
     map_ingest.start()
 
     tunnel = CloudflareTunnel(port=args.port, disabled=args.no_tunnel,
-                              on_ready=lambda _status: print_banner(args.port, tunnel))
+                              on_ready=lambda _status: print_banner(args.port, args.host, tunnel))
     tunnel.start()
 
-    print("[lidar-web] dashboard:  http://%s:%d" % (args.host, args.port))
+    lan_ip = _lan_ip()
+    print("[lidar-web] dashboard:  http://127.0.0.1:%d (local)" % args.port)
+    if args.host == "0.0.0.0" and lan_ip:
+        print("[lidar-web] dashboard:  http://%s:%d (network; devices on the same LAN)"
+              % (lan_ip, args.port))
+    else:
+        print("[lidar-web] dashboard:  bound to %s:%d" % (args.host, args.port))
     print("[lidar-web] live ingest: tcp://%s:%d (ROS bridge)" %
           (args.ingest_host, args.ingest_port))
     print("[lidar-web] map ingest:  tcp://%s:%d (SLAM exporter, loopback only)" %
           (args.ingest_host, args.map_port))
     print("[lidar-web] websocket:  /ws/points, /ws/map, /ws/dem")
-    print_banner(args.port, tunnel)
+    print_banner(args.port, args.host, tunnel)
     try:
         app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
     finally:

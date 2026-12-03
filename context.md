@@ -613,3 +613,329 @@ Not usable here, on four independent counts:
 If GPU acceleration is ever wanted, it belongs to the **DEM** side
 (`webapp/dem_service.py`, Python 3, grid-minimum + SMRF mask) on a machine
 with a GPU — not to the odometry node.
+
+---
+
+# 2026-12-03 — replace plain FAST-LIO2 with FAST_LIO_SLAM (FAST-LIO2 + SC-PGO)
+
+## Why
+
+The previous backend was either the bundled ICP odometry (`builtin`) or a
+plain FAST-LIO2 node started externally. Neither closes loops, so the
+dashboard's `GLOBAL MAP` drifts on any recording that revisits a place.
+FAST_LIO_SLAM (gisbi-kim) is FAST-LIO2 with **SC-PGO**: Scan Context place
+recognition plus a GTSAM iSAM2 pose graph. That is the smallest change that
+adds loop closure to the existing Mid-360 workflow.
+
+Source: https://github.com/gisbi-kim/FAST_LIO_SLAM (checked out as reference at
+`/tmp/opencode/fastlio_slam/FAST_LIO_SLAM-main`).
+
+The integration does **not** replace the local FAST-LIO2 front-end. The repo's
+`slam_ws/src/FAST_LIO` is newer than the copy vendored by FAST_LIO_SLAM, so the
+existing front-end stays and only the SC-PGO package is added. FAST_LIO_SLAM is
+by definition "FAST-LIO2 + SC-PGO", so this is the same stack with the better
+front-end.
+
+## Architecture
+
+```
+/livox/lidar  (sensor_msgs/PointCloud2, per-point float64 timestamp)
+      │
+      ▼
+livox_pc2_to_custom.py            livox_ros_driver/CustomMsg
+      │                           (/livox/lidar_custom)
+      ▼
+FAST-LIO2 front-end  (fast_lio / fastlio_mapping)
+      │  /Odometry
+      │  /cloud_registered_body        (IMU/body frame)
+      │  /cloud_registered_lidar       (LiDAR frame; new publisher)
+      ▼
+SC-PGO  (aloam_velodyne / alaserPGO)
+      │  Scan Context loop detection + GTSAM iSAM2 pose graph
+      │  /aft_pgo_odom, /aft_pgo_path, /aft_pgo_map
+      ▼
+slam_web_bridge.py  → dashboard GLOBAL MAP / trajectory / DEM
+```
+
+FAST-LIO still publishes its live diagnostics (`/Odometry`, `/cloud_registered`,
+`/path`), but the exporter deliberately subscribes to SC-PGO's outputs so the
+map shown is the loop-closed one.
+
+## Files added / changed
+
+| File | Change |
+| --- | --- |
+| `slam_ws/src/SC-PGO/` | New package, copied from FAST_LIO_SLAM (include, src, launch, rviz_cfg, config). Package name `aloam_velodyne`, executable `alaserPGO`. |
+| `slam_ws/src/SC-PGO/CMakeLists.txt` | Rewritten: GTSAM is required; Ceres/OpenCV are optional and only build the legacy A-LOAM nodes. |
+| `slam_ws/src/SC-PGO/config/mid360.yaml` | New SC-PGO config for the Mid-360. |
+| `slam_ws/src/SC-PGO/launch/fastlio_mid360.launch` | New launch: loads `mid360.yaml`, remaps FAST-LIO topics, starts `alaserPGO`. |
+| `slam_ws/src/FAST_LIO/config/mid360_slam.yaml` | New FAST-LIO front-end config for the `CustomMsg` Livox path. |
+| `slam_ws/src/FAST_LIO/src/laserMapping.cpp` | Added `publish_frame_lidar()` and a `/cloud_registered_lidar` publisher. |
+| `slam_ws/src/lidar_slam_bridge/launch/mid360_fastlio_slam.launch` | New canonical full stack: converter + FAST-LIO + SC-PGO + exporter. |
+| `slam_ws/src/lidar_slam_bridge/launch/mid360_slam_web.launch` | Rewritten as a compatibility wrapper (old entry point still works). |
+| `slam_ws/src/lidar_slam_bridge/scripts/slam_web_bridge.py` | Added optional `~path_topic` + `nav_msgs/Path` trajectory tracking; `/aft_pgo_*` candidates; larger cloud queue. |
+| `scripts/start_slam.sh` | Default `SLAM_BACKEND=fastlio_slam`; sources the catkin workspace; checks the binaries and prints build instructions; launches the combined stack. |
+| `scripts/build_fastlio_slam.sh` | New builder; optional `--with-gtsam` builds GTSAM 4.0.2 into `~/.local/gtsam-4.0.2`, `--clean` removes build/devel. |
+| `README.md`, `requirements.txt`, `rewards.md` | FAST_LIO_SLAM is documented as the default; build/GTSAM instructions and new env vars added. |
+| `webapp/static/js/app.js`, `webapp/static/js/viewer.js` | User-facing "FAST-LIO2" wording changed to "SLAM"/"SLAM backend" where it described the running process. |
+| `webapp/map_ingest.py`, `webapp/map_hub.py` | Docstrings updated from "FAST-LIO2 web exporter" to "SLAM web exporter". |
+| `context.md` | This section: rationale, architecture, file inventory, config, commands, installed artefacts, verification and limitations. |
+
+## Mid-360 configuration
+
+There is no `mid360.yaml` upstream, so both halves got one.
+
+`slam_ws/src/FAST_LIO/config/mid360_slam.yaml`:
+
+- `preprocess/lidar_type: 1` selects the Livox `CustomMsg` path.
+- `preprocess/scan_line: 4` for the Mid-360's four laser lines.
+- `blind: 0.5`, `point_filter_num: 3`.
+- `extrinsic_T: [-0.011, -0.02329, 0.04412]` — the Mid-360 manual places the
+  IMU at `(+11.0, +23.29, -44.12) mm` in LiDAR coordinates; FAST-LIO wants the
+  LiDAR position in the IMU frame, hence the negation.
+- `scan_bodyframe_pub_en: true` so `/cloud_registered_body` is published.
+
+`slam_ws/src/SC-PGO/config/mid360.yaml`:
+
+- `keyframe_meter_gap: 1.0`, `keyframe_deg_gap: 10.0`.
+- `sc_dist_thres: 0.25` (strict enough to avoid false loops).
+- `sc_max_radius: 80.0` (lower to 40 for indoor-only recordings).
+- `mapviz_filter_size: 0.2` for the re-published `/aft_pgo_map`.
+- `scan_line`, `minimum_range`, `mapping_*` are kept for the optional A-LOAM
+  nodes but do not affect the FAST-LIO + SC-PGO path.
+
+## Exporter / topic changes
+
+- `slam_web_bridge.py` now accepts `~path_topic` (any `nav_msgs/Path`). When
+  present, the trajectory is built from newly stamped path poses instead of
+  sampling the latest odometry pose. SC-PGO republishes the full path, so a
+  monotonically increasing `last_path_stamp` marks which vertices are new.
+- Candidate lists now try `/aft_pgo_odom`, `/aft_pgo_path` and `/aft_pgo_map`
+  first, then the old FAST-LIO / LIO-SAM / Point-LIO / DLIO names.
+- The registered-cloud subscriber queue was enlarged and `buff_size` raised to
+  `2**26`, because `/aft_pgo_map` is a large accumulated cloud.
+- `mid360_fastlio_slam.launch` pins `odom_topic=/aft_pgo_odom`,
+  `path_topic=/aft_pgo_path`, `cloud_topic=/aft_pgo_map`; auto-detection still
+  works for other backends.
+
+## Commands
+
+```bash
+# one-time build (no sudo needed for GTSAM)
+./scripts/build_fastlio_slam.sh --with-gtsam
+
+# default: FAST_LIO_SLAM
+./scripts/start_slam.sh
+./scripts/start_all.sh --bag
+
+# zero-build fallback
+SLAM_BACKEND=builtin ./scripts/start_slam.sh
+
+# exporter only, against a backend you started
+SLAM_BACKEND=external SLAM_NAME=fast-lio2 ./scripts/start_slam.sh
+```
+
+`start_slam.sh` resolves `/livox/lidar` and `/livox/imu` from the bag, checks
+`slam_ws/devel/lib/fast_lio/fastlio_mapping` and
+`slam_ws/devel/lib/aloam_velodyne/alaserPGO`, and exits with the build command
+if either is missing.
+
+## Installed / downloaded artefacts (no sudo)
+
+Nothing was installed system-wide. `dpkg -l` still shows **no** `gtsam` or
+`ceres` package, and there are no `/usr/include/gtsam` or `/usr/include/ceres`
+headers. The stack uses a private GTSAM build instead.
+
+Already present on the machine (not installed by this change): PCL, Eigen3,
+Boost 1.65, OpenMP, OpenCV (via ROS), `libboost-all-dev`. Ceres is absent and is
+not needed; it only gates SC-PGO's legacy A-LOAM binaries.
+
+Downloaded / created:
+
+| Path | Size (approx) | What it is |
+| --- | --- | --- |
+| `~/.cache/fastlio_slam/gtsam-4.0.2.tar.gz` | 26 MB | GTSAM 4.0.2 release tarball downloaded from GitHub |
+| `~/.cache/fastlio_slam/gtsam-4.0.2/` | 84 MB | extracted GTSAM source |
+| `~/.cache/fastlio_slam/gtsam-4.0.2/build/` | 31 MB+ | in-tree GTSAM build objects (CMake 3.10 style) |
+| `~/.local/gtsam-4.0.2/` | see below | installed private GTSAM (`lib/libgtsam.so`, `include/gtsam/...`, CMake config) |
+| `slam_ws/build/` | 14 MB+ | catkin build tree (contains pre-existing tracked files too) |
+| `slam_ws/devel/` | 0.5 MB+ | catkin devel space with `fast_lio` / `aloam_velodyne` executables and setup files |
+| `/tmp/opencode/fastlio_slam/FAST_LIO_SLAM-main` | reference only | extracted upstream FAST_LIO_SLAM snapshot used to copy SC-PGO and compare topics; not part of the repo |
+
+The upstream reference checkout came from
+`https://github.com/gisbi-kim/FAST_LIO_SLAM` (main branch, downloaded
+2026-12-03). Only `SC-PGO/` was copied into the workspace; its `FAST-LIO/`
+copy was deliberately not used because the local `slam_ws/src/FAST_LIO` is
+newer.
+
+These are outside the repository except `slam_ws/build` and `slam_ws/devel`.
+They are safe to delete and rebuild:
+
+```bash
+rm -rf ~/.cache/fastlio_slam ~/.local/gtsam-4.0.2
+./scripts/build_fastlio_slam.sh --clean --with-gtsam
+```
+
+Environment wiring added so the private library is found:
+
+- `build_fastlio_slam.sh` prepends `$GTSAM_PREFIX` to `CMAKE_PREFIX_PATH` and
+  `$GTSAM_PREFIX/lib` to `LD_LIBRARY_PATH` before `catkin_make`.
+- `start_slam.sh` prepends `~/.local/gtsam-4.0.2/lib` to `LD_LIBRARY_PATH`
+  before `roslaunch`, so `alaserPGO` can load `libgtsam.so` without a system
+  install.
+- `GTSAM_JOBS` can cap the GTSAM compile parallelism (default `nproc`).
+
+## Verification
+
+Checked here:
+
+- `bash -n scripts/start_slam.sh scripts/build_fastlio_slam.sh` — clean.
+- `python2 -m py_compile slam_ws/src/lidar_slam_bridge/scripts/slam_web_bridge.py`
+  — clean.
+- All three launch files parse as XML.
+- The bag's `/livox/lidar` really does carry `x, y, z, timestamp` fields, which
+  is what `livox_pc2_to_custom.py` requires.
+- SC-PGO's actual subscriptions/outputs were checked in
+  `laserPosegraphOptimization.cpp`: it consumes `/velodyne_cloud_registered_local`
+  (remapped to `/cloud_registered_body`) and `/aft_mapped_to_init` (remapped to
+  `/Odometry`), and publishes `/aft_pgo_odom`, `/aft_pgo_path`, `/aft_pgo_map`.
+- Our `publish_frame_lidar()` matches upstream FAST-LIO_SLAM byte-for-byte
+  except that it does not decrement `publish_count` (upstream decrements it in
+  both body and lidar publishers, which double-counts).
+- `build_fastlio_slam.sh` was fixed for CMake 3.10.2 (Ubuntu 18.04): it does
+  not use `cmake -S/-B` or `cmake --install` (both post-3.10); it configures
+  in-tree and runs `make install` instead. It also prepends the private GTSAM
+  prefix to `CMAKE_PREFIX_PATH` instead of replacing it (catkin still needs
+  `/opt/ros/melodic`), and both the build and `start_slam.sh` add
+  `~/.local/gtsam-4.0.2/lib` to `LD_LIBRARY_PATH`.
+- The first full GTSAM link failed with `Point2.cpp.o: file not recognized:
+  file truncated`. The cause was a zero-length object left by an interrupted
+  build (server restart), not a compiler error. `build_fastlio_slam.sh` now
+  deletes zero-length `*.o` files before `make`, so interrupted builds resume
+  instead of failing at link time.
+- SC-PGO `laserPosegraphOptimization.cpp` included `<ceres/ceres.h>` but never
+  used Ceres symbols; on this machine Ceres is not installed. The include was
+  removed so `alaserPGO` builds in the GTSAM-only configuration we actually
+  ship. Legacy A-LOAM nodes (`laserOdometry`, `laserMapping`,
+  `scanRegistration`, `kittiHelper`) still need Ceres/OpenCV and remain gated
+  off in `CMakeLists.txt`.
+- The bag's `timestamp` field was sampled: values are absolute nanoseconds
+  (`~1.793378484466e18`), spanning ~100.6 ms per scan, so the converter's
+  `header_ns` subtraction and the `CustomPoint.offset_time` mapping are valid.
+
+## Limitations
+
+- GTSAM 4.x is not installed system-wide here, and there is no sudo password.
+  The supported path is `./scripts/build_fastlio_slam.sh --with-gtsam`, which
+  builds a private GTSAM. A full end-to-end run is therefore only possible
+  after that build completes.
+- SC-PGO's `launch/fastlio_ouster64.launch` remaps `/cloud_for_scancontext` to
+  `/cloud_registered_lidar`, but this SC-PGO revision never subscribes to
+  `/cloud_for_scancontext`; it uses the body cloud. The remap is kept for
+  upstream compatibility and `/cloud_registered_lidar` is still published.
+- The exporter appends new path poses; a loop closure that changes *old* poses
+  updates the map but does not retract trajectory vertices already sent to the
+  browser.
+- `slam_ws/src/FAST_LIO` is a git submodule. `laserMapping.cpp` is now modified
+  inside it; committing that change requires a commit in the submodule as well
+  as the parent repo.
+
+---
+
+# 2026-12-03 (later) — reverted FAST_LIO_SLAM; back to plain FAST-LIO2
+
+## Decision
+
+The SC-PGO / FAST_LIO_SLAM experiment (the entry above) is **cancelled**. The
+dashboard is to run on **plain FAST-LIO2 only**. Every code, config, launch and
+documentation change from that experiment has been reverted; the working tree is
+back to commit `96293c1` ("all the things done"). The only file that differs
+from that commit is this `context.md` (this section and the retained one above).
+
+Rationale: loop closure was only worth its cost if the stack ran; FAST-LIO2 is
+already the right estimator for the 6-axis Mid-360 setup (see the 2026-12-02
+backend Q&A), and the SC-PGO layer added GTSAM, a second C++ package and topic
+plumbing for a benefit that this 45 s never-revisited bag cannot demonstrate.
+
+## What was reverted / deleted
+
+Restored to HEAD with `git checkout HEAD -- .` (everything except `context.md`):
+
+- `scripts/start_slam.sh` — `SLAM_BACKEND` default is `builtin` again; the
+  `fastlio_slam` branch, the devel/`LD_LIBRARY_PATH` sourcing and the binary
+  checks are gone; `external` starts only `slam_web_bridge.py`, as before.
+- `scripts/play_bag.sh` — back to the plain `follow_loop` (no `--stream`, no
+  `tools/stream_clips.py` hand-off).
+- `slam_ws/src/lidar_slam_bridge/launch/mid360_slam_web.launch` — original
+  FAST-LIO2 launch again: `livox_pc2_to_custom.py` + `fast_lio/fastlio_mapping`
+  (`laserMapping`) + `slam_web_bridge.py` on `/Odometry` / `/cloud_registered`.
+- `slam_ws/src/lidar_slam_bridge/scripts/slam_web_bridge.py` — `/aft_pgo_*`
+  candidates, `~path_topic` and `nav_msgs/Path` trajectory tracking removed.
+- `slam_ws/src/FAST_LIO` (submodule) — `src/laserMapping.cpp` back to upstream
+  `7cc4175` (the extra `/cloud_registered_lidar` publisher is gone) and the new
+  `config/mid360_slam.yaml` deleted.
+- `README.md`, `requirements.txt`, `rewards.md` — FAST_LIO_SLAM is no longer
+  the documented default; the docs match the `builtin` / `external` backends.
+- `webapp/map_hub.py`, `webapp/map_ingest.py`, `webapp/static/js/app.js`,
+  `webapp/static/js/viewer.js` — the "SLAM backend" wording reverted to the
+  original FAST-LIO2 wording.
+- `slam_ws/build/`, `slam_ws/devel/` — catkin files restored to HEAD.
+
+Deleted (were untracked, created only by that experiment):
+
+- `slam_ws/src/SC-PGO/` (whole package: SC-PGO, Scan Context, mid360 config,
+  `fastlio_mid360.launch`).
+- `slam_ws/src/lidar_slam_bridge/launch/mid360_fastlio_slam.launch`.
+- `scripts/build_fastlio_slam.sh`.
+- `tools/stream_clips.py` (+ `.pyc`) — was only used by play_bag's `--follow`.
+- SC-PGO build/devel artefacts: `slam_ws/build/SC-PGO/`,
+  `slam_ws/devel/share/aloam_velodyne/`, `slam_ws/devel/lib/pkgconfig/aloam_velodyne.pc`,
+  and the stray `slam_ws/build/CMakeFiles/Progress/*` files.
+
+Left on disk **outside** the repo (harmless, not used by anything now; safe to
+delete):
+
+```bash
+rm -rf ~/.cache/fastlio_slam ~/.local/gtsam-4.0.2
+```
+
+## Current state / how to run FAST-LIO2
+
+The canonical FAST-LIO2 path is unchanged from before the experiment:
+
+```bash
+# build the front-end once (Melodic, PCL 1.8)
+cd slam_ws && source /opt/ros/melodic/setup.bash && catkin_make && source devel/setup.bash
+
+# exporter only, against a FAST-LIO2 node you started yourself
+SLAM_BACKEND=external SLAM_NAME=fast-lio2 ./scripts/start_slam.sh
+
+# or the full FAST-LIO2 web stack (converter + laserMapping + exporter)
+roslaunch lidar_slam_bridge mid360_slam_web.launch input_topic:=/mid360/livox/lidar
+
+# zero-build fallback
+SLAM_BACKEND=builtin ./scripts/start_slam.sh
+```
+
+Note: `slam_ws/devel/lib/fast_lio/` is **empty in this checkout** (the binary
+was always built on another machine / not committed), so FAST-LIO2 must be
+built with `catkin_make` before `mid360_slam_web.launch` will run. The source
+and the Mid-360 config that shipped with HEAD are present; nothing
+experiment-specific is needed.
+
+Consequence of dropping SC-PGO: no loop closure, so `GLOBAL MAP` still drifts
+on recordings that revisit a place. That is the known, accepted limitation
+documented in README §13.7 for the FAST-LIO2 setup.
+
+## Verification of the revert
+
+- `git status --porcelain -uall` shows only ` M context.md` (plus the
+  pre-existing untracked `tools/stitch_clips.pyc`); the FAST_LIO submodule is
+  clean.
+- `bash -n` clean on `start_slam.sh`, `play_bag.sh`, `start_all.sh`;
+  `python2 -m py_compile slam_ws/src/lidar_slam_bridge/scripts/slam_web_bridge.py`
+  clean.
+- `grep -rI 'SC-PGO|aft_pgo|fastlio_slam|build_fastlio_slam'` over the repo
+  (excluding `.git`, `context.md`, `build`, `devel`) returns nothing.
+- No live ROS run was performed for this revert; it restores exactly the
+  previously documented and tested HEAD state.

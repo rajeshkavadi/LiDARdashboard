@@ -258,10 +258,21 @@ SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
 ```
 
 It uses `slam_ws/devel/lib/fast_lio/fastlio_mapping` from this checkout when that
-build exists, and falls back to `~/ws_livox/devel` otherwise (the Nano keeps its
-build there). Set `FASTLIO_WS=/path/to/ws` to force another workspace. Set
+build exists, then `~/mx_ws/devel` (the Nano's working ARM build), then
+`~/ws_livox/devel`. Set `FASTLIO_WS=/path/to/ws` to force another workspace. Set
 `LIDAR_TOPIC=/your/topic` in the environment when the driver topic is not
 `/livox/lidar`; it is forwarded as the launch's `input_topic`.
+
+Some FAST-LIO2 builds use `livox_ros_driver/CustomMsg` and others (including the
+Nano's `~/mx_ws` build) are patched for `livox_ros_driver2/CustomMsg`.
+`start_slam.sh` inspects the selected binary and passes the matching
+`custom_msg_pkg:=...` to the converter automatically, so both builds work. For
+a manual launch, pass it yourself:
+
+```bash
+roslaunch lidar_slam_bridge mid360_slam_web.launch \
+  custom_msg_pkg:=livox_ros_driver2
+```
 
 Wait until `start_all.sh` prints the dashboard URL before starting terminal 2 —
 that means `roscore` is up and `roslaunch` will find a master.
@@ -275,7 +286,8 @@ roslaunch lidar_slam_bridge mid360_slam_web.launch input_topic:=/livox/lidar_192
 
 Optional launch arguments: `map_port:=8766`, `backend_name:=fastlio2`,
 `tile_size:=20.0`, `voxel_size:=0.15`, `max_voxels:=2000000`,
-`custom_topic:=/livox/lidar_custom`.
+`custom_topic:=/livox/lidar_custom`, `custom_msg_pkg:=livox_ros_driver`
+(or `livox_ros_driver2`).
 
 ### Path B — native CustomMsg (lowest CPU on the Nano)
 
@@ -373,6 +385,10 @@ a drifting map.
 | Symptom | Cause / fix |
 |---|---|
 | `RLException: [fastlio_mapping] is neither a launch file ... nor a node` | Workspace not built, or `slam_ws/devel/setup.bash` not sourced in that terminal. |
+| `ModuleNotFoundError: No module named 'Queue'`, or the converter dies under the venv | An activated Python 3 venv put its `python` first on `PATH`, so a ROS node with `#!/usr/bin/env python` started under Python 3. The ROS Melodic scripts now use `#!/usr/bin/env python2`; pull the current checkout if you have an older copy. |
+| Webapp dies with `Illegal instruction` on the Nano | OpenBLAS guessed the wrong ARM core. `export OPENBLAS_CORETYPE=ARMV8`; `start_all.sh`/`start_slam.sh` now set it automatically on `aarch64`/`arm64`. |
+| `import livox_ros_driver` fails, or FAST-LIO2 ignores `/livox/lidar_custom` | The converter is publishing the other message package. `start_slam.sh` detects it from the binary; for a manual launch pass `custom_msg_pkg:=livox_ros_driver2` (or `livox_ros_driver`). |
+| FAST-LIO2 launch picks the wrong workspace | The resolver tries `slam_ws`, `~/mx_ws`, then `~/ws_livox`; force one with `FASTLIO_WS=/path/to/ws`. |
 | `RLException: [rviz_MID360.launch] is neither a launch file ...` | The driver launch files live in `launch_ROS1/`; use `roslaunch livox_ros_driver2 launch_ROS1/rviz_MID360.launch rviz_enable:=false`. |
 | `livox_ros_driver2` fails to configure (`package.xml` is for ROS 2) | It was not built with the ROS 1 manifest: `cp -f package_ROS1.xml package.xml` in the package and rebuild (step 4.2/5). |
 | `fastlio_mapping: cannot execute binary file` / `Illegal instruction` | The x86 `devel/` was reused. Move `build`/`devel` aside (step 5) and rebuild. |

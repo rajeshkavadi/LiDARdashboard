@@ -12,12 +12,14 @@
   <arg name="max_voxels" default="2000000" />
   <arg name="input_topic" default="/livox/lidar" />
   <arg name="custom_topic" default="/livox/lidar_custom" />
+  <arg name="custom_msg_pkg" default="livox_ros_driver" />
 
   <!-- PointCloud2 -> Livox CustomMsg, preserving real point timestamps. -->
   <node pkg="lidar_slam_bridge" type="livox_pc2_to_custom.py"
         name="livox_pc2_to_custom" output="screen">
     <param name="input_topic" value="$(arg input_topic)" />
     <param name="output_topic" value="$(arg custom_topic)" />
+    <param name="custom_msg_pkg" value="$(arg custom_msg_pkg)" />
   </node>
 
   <!-- FAST-LIO2 (upstream hku-mars FAST_LIO package name: fast_lio). -->

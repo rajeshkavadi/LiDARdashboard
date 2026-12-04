@@ -38,6 +38,12 @@ set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
 
+# Jetson Nano: OpenBLAS otherwise guesses the wrong ARM core and the Python 3
+# webapp dies with SIGILL. Only set it on ARMv8 so x86 hosts are untouched.
+case "$(uname -m 2>/dev/null)" in
+  aarch64|arm64) export OPENBLAS_CORETYPE="${OPENBLAS_CORETYPE:-ARMV8}" ;;
+esac
+
 # Folder used by a bare `--file`: the newest dated recording folder written by
 # record_sensors.sh (~/sensor_recording/<YYYY-MM-DD>/lidar_data), falling back
 # to the old flat layout.  LIDAR_BAG_DIR overrides it.

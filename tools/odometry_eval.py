@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python2
 # -*- coding: utf-8 -*-
 """Offline bag evaluation for the built-in ICP odometry (slam_core.py).
 

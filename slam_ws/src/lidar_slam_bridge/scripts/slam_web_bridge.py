@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python2
 # -*- coding: utf-8 -*-
 """Stream a SLAM backend's global map, pose and trajectory to the dashboard.
 

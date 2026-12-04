@@ -1194,3 +1194,161 @@ SLAM_BACKEND=external SLAM_NAME=fast-lio2 ./scripts/start_slam.sh
 - Not run live: no FAST-LIO2 binary or sensor was available in this environment;
   the launch path is the already-documented `mid360_slam_web.launch`, only the
   workspace sourcing/selection is new.
+
+---
+
+# 2026-12-04 (Nano) — actual workspace, message package, venv and OpenBLAS
+
+The `~/ws_livox` assumption above was wrong for this Nano. `~/ws_livox` only
+contains `livox_ros_driver2`; the working FAST-LIO2 build is
+`~/mx_ws/devel/lib/fast_lio/fastlio_mapping` (ARM aarch64), built from
+`~/mx_ws/src/FAST_LIO` and patched to use `livox_ros_driver2/CustomMsg`.
+The repo converter was publishing `livox_ros_driver/CustomMsg`, so even after
+finding the binary FAST-LIO2 would not receive its input. Two more issues only
+appeared with the documented workflow (`source ~/venvs/mx/bin/activate` and then
+`start_all.sh`): the venv's Python 3 hijacked the ROS Python-2 node shebangs,
+and the webapp's OpenBLAS build died with `SIGILL` unless
+`OPENBLAS_CORETYPE=ARMV8` was set.
+
+## What changed
+
+- `scripts/fastlio2_ws.sh`
+  - Candidate order is now explicit `FASTLIO_WS`, `LIVOX_WS`,
+    `<repo>/slam_ws`, `~/mx_ws`, `~/ws_livox`.
+  - New `fastlio2_msg_package` helper: reads the selected binary (falling back
+    to its `FAST_LIO/package.xml`/`CMakeLists.txt`) and reports
+    `livox_ros_driver2` or `livox_ros_driver`.
+- `scripts/start_slam.sh`
+  - Detects the message package for the selected workspace and passes
+    `custom_msg_pkg:=...` to the launch.
+  - Sets `OPENBLAS_CORETYPE=ARMV8` on `aarch64`/`arm64` (harmless elsewhere) so
+    Python nodes do not hit OpenBLAS `SIGILL` on the Nano.
+- `scripts/start_all.sh` — the same ARM-only OpenBLAS default, so the webapp
+  starts correctly even when launched from a non-interactive shell.
+- `slam_ws/src/lidar_slam_bridge/launch/mid360_slam_web.launch` — new
+  `custom_msg_pkg` argument (default `livox_ros_driver`), forwarded to the
+  converter.
+- `slam_ws/src/lidar_slam_bridge/scripts/livox_pc2_to_custom.py` — imports
+  either `livox_ros_driver.msg` or `livox_ros_driver2.msg` at runtime based on
+  `~custom_msg_pkg`; publishes the exact type the selected FAST-LIO2 binary
+  subscribes to.
+- All ROS Melodic Python-2 scripts now use `#!/usr/bin/env python2` instead of
+  `#!/usr/bin/env python`:
+  `ros_pkg/lidar_web_bridge/scripts/ros_bridge.py`,
+  `slam_ws/src/lidar_slam_bridge/scripts/lidar_odometry.py`,
+  `livox_pc2_to_custom.py`, `slam_web_bridge.py`,
+  `tools/odometry_eval.py`, `tools/stitch_clips.py`.
+  An activated Python 3 venv can no longer make `rosrun`/`roslaunch` start these
+  nodes under the wrong interpreter.
+- `README.md`/`fastlio2_guide.md` — workspace order, message-package selection,
+  manual launch argument, and troubleshooting rows for the venv/OpenBLAS/message
+  failures.
+
+## Verified on the Nano
+
+- Resolver selects `/home/nvidia/mx_ws` and reports
+  `livox_ros_driver2` (`slam_ws` has no FAST-LIO2 binary; `~/ws_livox` has only
+  the driver).
+- Controlled bag test (10 s Mid-360 clip, temporary roscore, bag, FAST-LIO2,
+  exporter): `/livox/lidar_custom` is `livox_ros_driver2/CustomMsg`,
+  `/Odometry` and `/cloud_registered` are published, exporter voxel/trajectory
+  counters rise, logs show `IMU Initial Done`, no import/crash errors.
+- Full user-path test with the venv active and `start_all.sh`:
+  `/api/status` reached `slam.status=mapping`, `slam.connected=true`,
+  `map.points=4297`, `map.tiles=8`, `map.trajectory=3`, pose age ~0.13 s.
+- All temporary processes stopped; ports 5000/8765/8766/11311 free; temporary
+  test scripts/logs removed.
+
+## Commands
+
+```bash
+source ~/venvs/mx/bin/activate
+cd ~/sayooj/LiDARdashboard
+
+# whole dashboard + FAST-LIO2
+SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --file ~/sayooj/sensor_recording/2026-11-27/
+
+# only the SLAM half, if the webapp is already running
+SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
+
+# force a workspace if needed
+FASTLIO_WS=$HOME/mx_ws SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
+```
+
+## Rollback
+
+The pre-fix copies of the touched files are in `~/fastlio2_fix_backup/` on the
+Nano. The repo changes are uncommitted, so `git diff` shows exactly what changed.
+
+The backup directory contains `fastlio2_ws.sh`, `start_slam.sh`, `start_all.sh`,
+`mid360_slam_web.launch`, `livox_pc2_to_custom.py` (plus the generated
+`livox_pc2_to_custom.py.new`), `lidar_odometry.py`, `slam_web_bridge.py`,
+`ros_bridge.py`, `odometry_eval.py` and `stitch_clips.py`. To roll a file back,
+copy it over the repo path and rebuild/restart nothing else — these are scripts,
+launch files and docs, not compiled binaries.
+
+## Environment and evidence (verified 2026-12-04)
+
+```
+host        Ubuntu 18.04.6 LTS, aarch64
+ros         melodic
+python2     Python 2.7.17 (/usr/bin/python2)
+venv        source ~/venvs/mx/bin/activate
+            (under it: python = 3.6, python2 = /usr/bin/python2)
+repo        /home/nvidia/sayooj/LiDARdashboard
+workspace   /home/nvidia/mx_ws
+msg package livox_ros_driver2
+```
+
+Resolver output on the Nano:
+
+```bash
+$ source scripts/fastlio2_ws.sh
+$ ws="$(fastlio2_find_workspace "$PWD")"; echo "$ws"
+/home/nvidia/mx_ws
+$ echo "$(fastlio2_msg_package "$ws")"
+livox_ros_driver2
+```
+
+FAST-LIO2 binary identity:
+
+```
+$ file /home/nvidia/mx_ws/devel/lib/fast_lio/fastlio_mapping
+ELF 64-bit LSB shared object, ARM aarch64, version 1 (GNU/Linux),
+dynamically linked, interpreter /lib/ld-linux-aarch64.so.1,
+for GNU/Linux 3.7.0, BuildID[sha1]=f39bef912d728f430b95a87089843aab473e6ea6,
+with debug_info, not stripped
+```
+
+SHA-256 of the touched files, identical in the repo working tree and on the
+Nano (`/home/nvidia/sayooj/LiDARdashboard`) after the final sync:
+
+```
+78944cde5febfad09133dcfca709a2c5cb3968d9720f502111c058674db89f23  scripts/fastlio2_ws.sh
+842bae7c7b389fba9a799c6be6508ee097949029ab48b045353dd0b6e6872966  scripts/start_slam.sh
+577cb80f4eeed162c9c21c5719c9f0d58723cdacdcc96a7abdb1774b72500458  scripts/start_all.sh
+8b176452e84593f46cc04520e68357b47885345a3121f60d26f138361c1f2e54  slam_ws/src/lidar_slam_bridge/launch/mid360_slam_web.launch
+a87b922e67254e8ead0cd9b8f69202eace0ae126a34996b28e8e712309c95b4b  slam_ws/src/lidar_slam_bridge/scripts/livox_pc2_to_custom.py
+333e3c0845c91d4452601a67a9f7ada339f8ef23f1f435f5cb535685d99fb073  slam_ws/src/lidar_slam_bridge/scripts/lidar_odometry.py
+e0400c1d5605ba6fa46c91ea5e2c3b651747f7a9ac613ee2095c9ee4522d9862  slam_ws/src/lidar_slam_bridge/scripts/slam_web_bridge.py
+d26c57a94347985b6644673c2c8502ad00003bd2ecd7a10b9b0210e4d1abf7e4  ros_pkg/lidar_web_bridge/scripts/ros_bridge.py
+6d81ea21def4e249beab9296ac1cafaf65ef8812d72c5c2bc02b8574335ac612  tools/odometry_eval.py
+ef93af0b9cf8060fc54f25095a3b28a4783c457d01912e2865a0161f57712093  tools/stitch_clips.py
+32ad14b3317a8cb008f3aaaa03873e2e67e9bf2a30e180c5175bd49b6e92be5f  README.md
+326728044a5d11d9e49537f188d660ea550cf4dfe17230ed961b6b78f4cdf9bd  fastlio2_guide.md
+```
+
+(The `context.md` hash changes whenever this section is edited; it is a doc, so
+it is not part of the runtime fix.)
+
+## Notes / constraints honoured
+
+- No packages were installed on the Nano; only existing workspaces, the venv and
+  environment variables were used.
+- No OS or boot configuration was changed; all edits are inside the repo plus
+  the `~/fastlio2_fix_backup/` copies.
+- No services or ROS nodes were left running: ports 5000/8765/8766/11311 were
+  confirmed free and temporary test scripts/logs were removed.
+- Changes remain uncommitted in both the local repo and the Nano repo, so
+  `git diff` / `git status` is the authoritative list of what the fix touched.
+

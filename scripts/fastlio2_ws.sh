@@ -10,7 +10,8 @@
 #   1. $FASTLIO_WS                  explicit override (a catkin workspace)
 #   2. $LIVOX_WS                    Livox workspace override
 #   3. <repo>/slam_ws               the build inside this checkout
-#   4. $HOME/ws_livox               backup (the Nano keeps its build here)
+#   4. $HOME/mx_ws                  the Nano's working FAST-LIO2 build
+#   5. $HOME/ws_livox               backup (Nano's Livox driver workspace)
 #
 # A workspace only counts when both the built node
 # (devel/lib/fast_lio/fastlio_mapping) and devel/setup.bash exist, so an empty
@@ -30,7 +31,8 @@ fastlio2_workspace_candidates() {
   local ws seen=" "
 
   for ws in "${FASTLIO_WS:-}" "${LIVOX_WS:-}" \
-            "${repo_root%/}/slam_ws" "${HOME:-$repo_root}/ws_livox"; do
+            "${repo_root%/}/slam_ws" "${HOME:-$repo_root}/mx_ws" \
+            "${HOME:-$repo_root}/ws_livox"; do
     [ -n "$ws" ] || continue
     ws="$(fastlio2_expand_home "$ws")"
     ws="${ws%/}"
@@ -50,6 +52,32 @@ fastlio2_has_build() {
   [ -n "$ws" ] \
     && [ -x "$ws/devel/lib/fast_lio/fastlio_mapping" ] \
     && [ -f "$ws/devel/setup.bash" ]
+}
+
+# Print the Livox message package the FAST-LIO2 build was compiled against.
+# Upstream FAST_LIO uses livox_ros_driver (v1) while some Nano builds are
+# patched for livox_ros_driver2. The message classes differ, so the converter
+# has to publish the exact type the selected binary subscribes to.
+fastlio2_msg_package() {
+  local ws bin
+  ws="$(fastlio2_expand_home "${1:-}")"
+  ws="${ws%/}"
+  bin="$ws/devel/lib/fast_lio/fastlio_mapping"
+
+  # The message type name is embedded in the binary. Prefer it over the source
+  # tree so binary-only workspaces are handled too.
+  if [ -n "$ws" ] && [ -f "$bin" ] \
+     && grep -aq 'livox_ros_driver2/CustomMsg' "$bin" 2>/dev/null; then
+    printf '%s\n' livox_ros_driver2
+    return 0
+  fi
+  if [ -n "$ws" ] && [ -d "$ws/src/FAST_LIO" ] \
+     && grep -rqs 'livox_ros_driver2' \
+          "$ws/src/FAST_LIO/package.xml" "$ws/src/FAST_LIO/CMakeLists.txt" 2>/dev/null; then
+    printf '%s\n' livox_ros_driver2
+    return 0
+  fi
+  printf '%s\n' livox_ros_driver
 }
 
 # Print the first workspace with a usable FAST-LIO2 build. Returns 1 if none.

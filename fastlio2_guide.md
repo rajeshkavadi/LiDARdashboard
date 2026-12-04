@@ -251,6 +251,18 @@ source slam_ws/devel/setup.bash
 roslaunch lidar_slam_bridge mid360_slam_web.launch input_topic:=/livox/lidar
 ```
 
+Or let `start_slam.sh` choose the workspace and start the same launch:
+
+```bash
+SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
+```
+
+It uses `slam_ws/devel/lib/fast_lio/fastlio_mapping` from this checkout when that
+build exists, and falls back to `~/ws_livox/devel` otherwise (the Nano keeps its
+build there). Set `FASTLIO_WS=/path/to/ws` to force another workspace. Set
+`LIDAR_TOPIC=/your/topic` in the environment when the driver topic is not
+`/livox/lidar`; it is forwarded as the launch's `input_topic`.
+
 Wait until `start_all.sh` prints the dashboard URL before starting terminal 2 —
 that means `roscore` is up and `roslaunch` will find a master.
 
@@ -261,8 +273,9 @@ under another name (multi-LiDAR setups often get `/livox/lidar_<ip>`), pass it:
 roslaunch lidar_slam_bridge mid360_slam_web.launch input_topic:=/livox/lidar_192_168_1_1xx
 ```
 
-Optional launch arguments: `map_port:=8766`, `tile_size:=20.0`,
-`voxel_size:=0.15`, `max_voxels:=2000000`, `custom_topic:=/livox/lidar_custom`.
+Optional launch arguments: `map_port:=8766`, `backend_name:=fastlio2`,
+`tile_size:=20.0`, `voxel_size:=0.15`, `max_voxels:=2000000`,
+`custom_topic:=/livox/lidar_custom`.
 
 ### Path B — native CustomMsg (lowest CPU on the Nano)
 

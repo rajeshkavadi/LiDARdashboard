@@ -1000,3 +1000,197 @@ use this on a trusted network.
    `127.0.0.1:5000`.
 4. On the Jetson, make sure the URL uses the *host's* IP, not `localhost`
    (which always means the Jetson itself).
+
+---
+
+# 2026-12-04 — audit of what the cancelled FAST_LIO_SLAM attempt left installed
+
+The FAST_LIO_SLAM experiment stays **cancelled** (see the 2026-12-03 "later"
+section). Nothing below re-enables it. This is the inventory requested after the
+revert: what was downloaded/installed, what is still on disk, and how to remove
+it.
+
+## Repo state (verified 2026-12-04)
+
+- Working tree is at `dfc94d9` ("same network visibility"); apart from this
+  `context.md` audit, everything is clean and the revert to plain FAST-LIO2 is
+  intact.
+- No `slam_ws/src/SC-PGO/`, no `scripts/build_fastlio_slam.sh`, no
+  `mid360_fastlio_slam.launch`, no `fastlio_slam` branch in
+  `scripts/start_slam.sh` (default is still `SLAM_BACKEND=builtin`).
+- `slam_ws/src/FAST_LIO` submodule is clean (no `/cloud_registered_lidar`
+  patch, no `config/mid360_slam.yaml`; the shipped `config/mid360.yaml` is
+  there).
+- `slam_ws/devel/lib/fast_lio/` is empty: the FAST-LIO2 binary was never built
+  in this checkout.
+- One leftover from the abandoned build was found and removed:
+  `slam_ws/devel/lib/aloam_velodyne/` (empty directory, no binaries, no git
+  content).
+- No `SC-PGO`/`aloam`/`GTSAM` strings remain in `slam_ws/build` or
+  `slam_ws/devel`, and `git status --porcelain -uall` shows only `context.md`
+  modified.
+
+## Installed outside the repo
+
+| Path | Size | Contents / status |
+| --- | --- | --- |
+| `~/.local/gtsam-4.0.2/` | 9.0 MB | **Complete** GTSAM 4.0.2 install: `lib/libgtsam.so.4.0.2` (4.7 MB), `lib/libmetis.so`, `lib/libCppUnitLite.a`, `include/gtsam/...`, `lib/cmake/GTSAM/GTSAMConfig.cmake`, `bin/wrap` |
+| `~/.cache/fastlio_slam/gtsam-4.0.2.tar.gz` | 26 MB | GitHub release tarball (`borglab/gtsam`, tag `4.0.2`) |
+| `~/.cache/fastlio_slam/gtsam-4.0.2/` | 84 MB | extracted GTSAM source |
+| `~/.cache/fastlio_slam/gtsam-4.0.2/build/` | 39 MB | in-tree build objects (included in the 84 MB above) |
+| `~/.cache/fastlio_slam/` (total) | 148 MB | tarball + source + build cache |
+
+GTSAM build settings used (for reproducibility):
+GTSAM 4.0.2, Release, `CMAKE_INSTALL_PREFIX=~/.local/gtsam-4.0.2`,
+`GTSAM_BUILD_TESTS=OFF`, `GTSAM_BUILD_EXAMPLES_ALWAYS=OFF`,
+`GTSAM_BUILD_UNSTABLE=OFF`, `GTSAM_BUILD_PYTHON=OFF`,
+`GTSAM_USE_SYSTEM_EIGEN=ON`, `GTSAM_WITH_TBB=OFF`, `-j2` (Boost 1.65.1,
+Eigen 3.3.4; MKL, GeographicLib and Doxygen were absent but are not needed).
+CMake 3.10.2 does not support `cmake -S/-B` or `cmake --install`, so the build
+was configured in-tree and installed with `make install`.
+
+The GTSAM install works: a throwaway program including
+`gtsam/geometry/Pose2.h` and `gtsam/nonlinear/ISAM2.h` compiled, linked and
+ran. Note that `libmetis.so` is a *transitive* dependency of `libgtsam.so`, so
+link-time RPATH alone is not enough at runtime; `LD_LIBRARY_PATH` must include
+`~/.local/gtsam-4.0.2/lib` (this is why the deleted build/start scripts exported
+it). If the install is ever reused, set:
+
+```bash
+export CMAKE_PREFIX_PATH="$HOME/.local/gtsam-4.0.2:${CMAKE_PREFIX_PATH:-}"
+export LD_LIBRARY_PATH="$HOME/.local/gtsam-4.0.2/lib:${LD_LIBRARY_PATH:-}"
+```
+
+## Installed system-wide
+
+**Nothing.** In particular:
+
+- No `apt`/`dpkg` packages were installed (no `gtsam`, no `ceres`).
+- No `/usr/include/gtsam`, `/usr/include/ceres`, `/usr/local/lib/libgtsam.so`
+  or `/opt/ros/melodic/lib/libgtsam.so`.
+- `ldconfig -p` has no GTSAM entry; no `ld.so.conf.d` file was added.
+- No changes to `~/.bashrc`, `~/.profile` or system environment files.
+- No services, udev rules or firewall changes.
+
+Already present before the attempt and still unchanged: PCL, Eigen3 3.3.4,
+Boost 1.65.1, OpenMP, OpenCV (via ROS). **Ceres is still not installed**;
+SC-PGO's `alaserPGO` never built because the attempt was interrupted, and the
+Ceres include removal made during the attempt no longer exists after the
+revert.
+
+## What the interruption left behind
+
+- The GTSAM build/link was interrupted once by a server restart, leaving a
+  zero-length `Point2.cpp.o`. Deleting zero-length `*.o` files fixed the link.
+- `slam_ws` catkin got as far as compiling `alaserPGO` and
+  `fastlio_mapping`, but no executable was produced before the revert.
+- The only repo-side residue was the empty `slam_ws/devel/lib/aloam_velodyne/`
+  directory removed above.
+
+## Cleanup (frees ~157 MB, no repo impact)
+
+```bash
+rm -rf ~/.cache/fastlio_slam ~/.local/gtsam-4.0.2
+```
+
+That removes the only things this experiment installed outside the repository.
+The repo is already clean and needs no further revert.
+
+## If FAST_LIO_SLAM is ever retried
+
+The full procedure, file list, topic contract and verification notes are in the
+retained 2026-12-03 section above. The deleted pieces (SC-PGO package,
+`build_fastlio_slam.sh`, `mid360_fastlio_slam.launch`, bridge path support)
+would have to be recreated. The GTSAM install in `~/.local/gtsam-4.0.2` can be
+reused as-is; only the two environment variables above are required. Do not
+reuse it while the plain-FAST-LIO2 decision stands.
+
+---
+
+# 2026-12-04 (later) — FAST-LIO2 build fallback: this checkout first, then ~/ws_livox
+
+## Why
+
+The PC and the Jetson Nano do not keep the FAST-LIO2 build in the same place.
+On the PC the build can live inside the repository (`slam_ws/build`,
+`slam_ws/devel`); on the Nano the working build lives in `~/ws_livox`. Until now
+`SLAM_BACKEND=fastlio2` did not exist: FAST-LIO2 had to be started by hand from
+whichever workspace happened to be sourced, and pointing it at the wrong one
+either failed with `[fastlio_mapping] is neither a launch file ... nor a node`
+or ran a foreign-architecture binary.
+
+Request: when the webapp uses FAST-LIO2, use the build inside this checkout if
+it is present, otherwise fall back to `~/ws_livox`.
+
+## What changed
+
+- New `scripts/fastlio2_ws.sh` (sourceable, not executed) — the single place that
+  resolves a FAST-LIO2 workspace. A candidate only counts when both
+  `devel/lib/fast_lio/fastlio_mapping` is executable and `devel/setup.bash`
+  exists, so an empty/source-only checkout cannot hide a working backup.
+  Order:
+  1. `$FASTLIO_WS` — explicit override.
+  2. `$LIVOX_WS` — Livox workspace override.
+  3. `<repo>/slam_ws` — the build inside this checkout.
+  4. `$HOME/ws_livox` — backup / the Nano's normal location.
+
+  Exported helpers: `fastlio2_workspace_candidates`, `fastlio2_has_build`,
+  `fastlio2_find_workspace`.
+
+- `scripts/start_slam.sh`
+  - New backend `SLAM_BACKEND=fastlio2` (aliases `fast-lio2`, `fast_lio`,
+    `fastlio`). It resolves the workspace with the helper above, sources that
+    workspace's `devel/setup.bash`, and launches
+    `lidar_slam_bridge mid360_slam_web.launch` (converter + `laserMapping` +
+    exporter on 8766). `LIDAR_TOPIC` is forwarded as `input_topic:=...`;
+    `LIDAR_MAP_PORT` is forwarded as `map_port:=...`, and `SLAM_NAME` (default
+    `fastlio2`) as `backend_name:=...` for the dashboard label.
+  - `mid360_slam_web.launch` gained the `backend_name` argument (default
+    `fastlio2`) so the exporter no longer reports the old `generic` label.
+  - `catkin`'s `setup.bash` rewrites `ROS_PACKAGE_PATH`, which would drop this
+    checkout. `start_slam.sh` puts `<repo>/slam_ws/src` back after sourcing the
+    selected workspace, so the launch file and exporter always come from this
+    repository even when the FAST-LIO2 binary comes from `~/ws_livox`.
+  - If no candidate has a build, it lists every path it checked and prints the
+    `catkin_make` commands, then exits 2. `FASTLIO_WS` can point it at another
+    workspace.
+  - `builtin` (default) and `external` are unchanged. `external` still starts
+    only the exporter, for a FAST-LIO2/Point-LIO/LIO-SAM/DLIO node the user
+    started themselves.
+  - Header/environment docs updated.
+
+- `README.md` §13.1/§13.2/§13.3 — FAST-LIO2 table row, the
+  `SLAM_BACKEND=fastlio2` command, `FASTLIO_WS`, and the precedence.
+
+- `fastlio2_guide.md` §7 Path A — documents the automatic workspace selection in
+  addition to the manual `source slam_ws/devel/setup.bash` + `roslaunch` path.
+
+## Commands
+
+```bash
+# the webapp's SLAM entry point; no need to source the workspace first
+SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
+
+# same, as part of the whole stack
+SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --bag
+
+# force a workspace instead of the automatic order
+FASTLIO_WS=~/another_ws SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
+
+# still supported: attach the exporter to a node you launched yourself
+SLAM_BACKEND=external SLAM_NAME=fast-lio2 ./scripts/start_slam.sh
+```
+
+## Verified
+
+- `bash -n scripts/start_slam.sh scripts/fastlio2_ws.sh` — clean.
+- Resolver unit check with a throwaway workspace: `FASTLIO_WS=<tmp> ...` returns
+  that workspace when `devel/lib/fast_lio/fastlio_mapping` is executable and
+  `devel/setup.bash` exists.
+- In this checkout the resolver reports no build (`slam_ws/devel/lib/fast_lio/`
+  is empty and the checked `~/ws_livox` here has no `fastlio_mapping`), so
+  `SLAM_BACKEND=fastlio2` exits 2 with the checked paths and build instructions
+  instead of starting a half-working stack.
+- Not run live: no FAST-LIO2 binary or sensor was available in this environment;
+  the launch path is the already-documented `mid360_slam_web.launch`, only the
+  workspace sourcing/selection is new.

@@ -6,6 +6,7 @@
   -->
 
   <arg name="map_port" default="8766" />
+  <arg name="backend_name" default="fastlio2" />
   <arg name="tile_size" default="20.0" />
   <arg name="voxel_size" default="0.15" />
   <arg name="max_voxels" default="2000000" />
@@ -37,6 +38,7 @@
         name="slam_web_bridge" output="screen">
     <param name="odom_topic" value="/Odometry" />
     <param name="cloud_topic" value="/cloud_registered" />
+    <param name="backend_name" value="$(arg backend_name)" />
     <param name="server_host" value="127.0.0.1" />
     <param name="server_port" value="$(arg map_port)" />
     <param name="tile_size" value="$(arg tile_size)" />

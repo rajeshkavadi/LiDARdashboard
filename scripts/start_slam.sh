@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 # Start the SLAM stack that feeds the dashboard's GLOBAL MAP.
 #
-# Two processes:
-#   1. lidar_odometry.py  - portable ICP odometry (numpy/scipy only, no build)
-#   2. slam_web_bridge.py - exports pose/trajectory/tiles to the web backend
+# Backends:
+#   builtin  (default) portable ICP odometry (numpy/scipy only, no build)
+#   fastlio2           FAST-LIO2 launched from a workspace that already has it:
+#                      the build inside this checkout (slam_ws) when present,
+#                      otherwise the backup in ~/ws_livox. Starts the
+#                      PointCloud2 -> CustomMsg converter, laserMapping and the
+#                      exporter (mid360_slam_web.launch).
+#   external           FAST-LIO2 / Point-LIO / LIO-SAM / DLIO already running;
+#                      only the exporter is started, and it auto-detects the
+#                      odometry and registered-cloud topics.
 #
 # The backend itself is a different script (scripts/start_web.sh); start it
 # first, or use scripts/start_all.sh.
 #
 # Environment:
-#   SLAM_BACKEND   "builtin" (default) or "external"
-#                  external = FAST-LIO2 / Point-LIO / LIO-SAM / DLIO already
-#                  running; only the exporter is started, and it auto-detects
-#                  the odometry and registered-cloud topics.
-#   LIDAR_TOPIC    point cloud topic (default: auto-detect)
+#   SLAM_BACKEND   "builtin" (default), "fastlio2" or "external"
+#   FASTLIO_WS     explicit FAST-LIO2 workspace (default: this checkout's
+#                  slam_ws if it has a build, then ~/ws_livox)
+#   LIDAR_TOPIC    point cloud topic (default: /livox/lidar for fastlio2,
+#                  auto-detect for the other backends)
 #   IMU_TOPIC      IMU topic (default: auto-detect)
 #   DESKEW         0 to disable per-point motion compensation (default 1)
 set -e
@@ -35,6 +42,9 @@ fi
 
 export ROS_PACKAGE_PATH="${HERE}/slam_ws/src:${ROS_PACKAGE_PATH:-}"
 BACKEND="${SLAM_BACKEND:-builtin}"
+case "$BACKEND" in
+  fastlio2|fast-lio2|fast_lio|fastlio) BACKEND=fastlio2 ;;
+esac
 MAP_PORT="${LIDAR_MAP_PORT:-8766}"
 DESKEW="${DESKEW:-1}"
 
@@ -65,6 +75,48 @@ cleanup() {
   done
 }
 trap cleanup EXIT INT TERM
+
+if [ "$BACKEND" = "fastlio2" ]; then
+  # Pick the first workspace that actually has the FAST-LIO2 binary: an
+  # explicit FASTLIO_WS/LIVOX_WS, this checkout's slam_ws, then ~/ws_livox.
+  # shellcheck source=scripts/fastlio2_ws.sh
+  source "$HERE/scripts/fastlio2_ws.sh"
+  if ! FASTLIO_WORKSPACE="$(fastlio2_find_workspace "$HERE")"; then
+    echo "start_slam: no FAST-LIO2 build found. Checked:" >&2
+    while IFS= read -r _ws; do
+      [ -n "$_ws" ] || continue
+      echo "start_slam:   $_ws/devel/lib/fast_lio/fastlio_mapping" >&2
+    done < <(fastlio2_workspace_candidates "$HERE")
+    echo "start_slam: build it in this checkout (slam_ws) or in ~/ws_livox:" >&2
+    echo "start_slam:   cd <workspace> && source /opt/ros/melodic/setup.bash" >&2
+    echo "start_slam:   catkin_make && source devel/setup.bash" >&2
+    echo "start_slam: or point FASTLIO_WS at a built workspace." >&2
+    exit 2
+  fi
+  unset _ws
+  if ! command -v roslaunch >/dev/null 2>&1; then
+    echo "start_slam: roslaunch not found; source /opt/ros/melodic/setup.bash" >&2
+    exit 2
+  fi
+  echo "[slam] backend: FAST-LIO2 (workspace: $FASTLIO_WORKSPACE)"
+  # shellcheck disable=SC1090
+  source "$FASTLIO_WORKSPACE/devel/setup.bash"
+  # A catkin setup.bash rebuilds ROS_PACKAGE_PATH from its own workspace, so put
+  # this checkout back: the launch file and exporter always come from here, even
+  # when the FAST-LIO2 binary lives in ~/ws_livox.
+  export ROS_PACKAGE_PATH="$HERE/slam_ws/src:${ROS_PACKAGE_PATH:-}"
+
+  FASTLIO_ARGS=("map_port:=$MAP_PORT"
+                "backend_name:=${SLAM_NAME:-$BACKEND}")
+  if [ -n "${LIDAR_TOPIC:-}" ]; then
+    FASTLIO_ARGS+=("input_topic:=$LIDAR_TOPIC")
+  fi
+  # converter + laserMapping + exporter (8766)
+  roslaunch lidar_slam_bridge mid360_slam_web.launch "${FASTLIO_ARGS[@]}" &
+  PIDS+=("$!")
+  wait
+  exit 0
+fi
 
 if [ "$BACKEND" = "builtin" ]; then
   echo "[slam] backend: built-in ICP odometry (no FAST-LIO2, no build)"

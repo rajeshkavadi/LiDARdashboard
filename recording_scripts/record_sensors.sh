@@ -56,8 +56,8 @@ set -o pipefail
 SEGMENT_SECONDS="${SEGMENT_SECONDS:-10}"
 GPS_DEV="${GPS_DEV:-/dev/ttyACM0}"
 NET_IFACE="${NET_IFACE:-enp0s31f6}"
-LIDAR_IP="${LIDAR_IP:-192.168.1.193}"
-LOCAL_IP="${LOCAL_IP:-192.168.1.50/24}"
+LIDAR_IP="${LIDAR_IP:-10.77.77.193}"
+LOCAL_IP="${LOCAL_IP:-10.77.77.5/24}"
 ROS_SETUP="${ROS_SETUP:-/opt/ros/melodic/setup.bash}"
 LIVOX_LAUNCH="${LIVOX_LAUNCH:-rviz_MID360s.launch}"
 TOPICS="${TOPICS:-/livox/lidar /livox/imu}"
@@ -83,8 +83,8 @@ record_sensors.sh -- segmented u-blox GPS + Livox MID-360S recorder
   -d, --duration SEC   length of each segment in seconds (default: 10)
       --gps-dev DEV    GPS serial device (default: /dev/ttyACM0)
       --iface IF       ethernet interface to the LiDAR (default: enp0s31f6)
-      --lidar-ip IP    LiDAR IP (default: 192.168.1.193)
-      --local-ip CIDR  laptop IP on that interface (default: 192.168.1.50/24)
+      --lidar-ip IP    LiDAR IP (default: 10.77.77.193)
+      --local-ip CIDR  laptop IP on that interface (default: 10.77.77.5/24)
       --output-dir DIR root folder (default: ~/sensor_recording/<today's date>)
                        runs land in <DIR>/lidar_data and <DIR>/gps_data
       --launch NAME    livox_ros_driver2 launch file (default: rviz_MID360s.launch)

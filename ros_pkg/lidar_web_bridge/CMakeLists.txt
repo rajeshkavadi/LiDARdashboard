@@ -8,5 +8,5 @@ catkin_package()
 catkin_install_python(PROGRAMS scripts/ros_bridge.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 
-install(DIRECTORY launch rviz
+install(DIRECTORY launch rviz config
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})

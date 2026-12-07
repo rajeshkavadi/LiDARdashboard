@@ -24,7 +24,8 @@ is started by a single script. From the repository root:
 
 ```bash
 cd ~/LiDARdashboard
-./scripts/start_all.sh                     # full stack, live LiDAR
+./scripts/start_all.sh --live              # full stack + start the Livox driver
+./scripts/start_all.sh                     # full stack, driver already running
 ./scripts/start_all.sh --bag              # full stack + replay the default bag
 ./scripts/start_all.sh /path/to/other.bag # full stack + replay that bag
 ./scripts/start_all.sh --bag=/path/other.bag
@@ -35,6 +36,12 @@ cd ~/LiDARdashboard
 
 The script prints a banner with the local URL and the Cloudflare Quick Tunnel
 URL, then starts each component in order and stops all of them with `Ctrl-C`.
+With `--live` it also starts the Livox MID-360S driver, so nothing has to be
+started in another terminal: the bridge, SLAM and DEM consume `/livox/lidar`
+and `/livox/imu` directly from the sensor. Without `--live`, those topics are
+expected from a driver you started yourself (the old workflow). The current
+LiDAR address is **10.77.77.193** and the host Ethernet address is
+**10.77.77.5**; override with `LIVOX_IP`, `LIVOX_HOST_IP` or `LIVOX_IFACE`.
 When a bag was given, it is played **once**: at the end of the recording the
 whole stack (dashboard, tunnel, bridge, SLAM, DEM) is stopped and the script
 exits, so an unattended run cleans up after itself.
@@ -59,6 +66,9 @@ Useful variants:
 NO_TUNNEL=1 ./scripts/start_all.sh --bag          # offline; no cloudflared needed
 NO_DEM=1    ./scripts/start_all.sh --bag          # skip the DEM worker
 NO_SLAM=1   ./scripts/start_all.sh --bag          # LIVE view only, no global map
+NO_TUNNEL=1 ./scripts/start_all.sh --live         # direct sensor, no tunnel
+LIVOX_IP=10.77.77.193 LIVOX_HOST_IP=10.77.77.5 \
+  ./scripts/start_all.sh --live                   # explicit addresses
 NO_TUNNEL=1 ./scripts/start_all.sh ~/bags/site2.bag   # any bag, anywhere
 ```
 
@@ -427,12 +437,52 @@ Launching Firefox from the desktop app menu also works. Hard-refresh with
 
 Stop in reverse order: Terminal 4 (bag), 3 (bridge), 2 (backend), 1 (roscore).
 
-### 5.1 LiDAR driver (existing, unchanged)
+### 5.1 LiDAR driver
+
+`scripts/start_all.sh --live` starts the MID-360S driver for you through
+`scripts/start_live.sh`: it writes a config for the current LiDAR address
+(`10.77.77.193`), assigns the host address (`10.77.77.5/24`) to the Ethernet
+interface when it can, and launches `livox_ros_driver2` with PointCloud2
+output (`/livox/lidar` and `/livox/imu`) and no RViz window.
+
+The script also stops NetworkManager from managing the sensor interface. If it
+did, NM's default DHCP profile could deactivate the link or flush the static
+address while the driver is starting, which makes the SDK's broadcast discovery
+fail with `Detection lidars failed, Send to lidar failed` (errno
+`ENETUNREACH`) a few seconds after the ping succeeded. The interface stays
+unmanaged until you undo it:
+
+```bash
+sudo nmcli device set enp0s31f6 managed yes   # only if you need NM on that port
+```
+
+Assigning the host address needs root. If sudo has no cached credentials,
+`--live` prints the two `ip` commands to run once and stops, rather than
+leaving a driver that cannot receive data. When the interface is already
+configured, skip the check with
+`LIVOX_SETUP_NET=0 ./scripts/start_all.sh --live` (or `--no-net` when running
+`scripts/start_live.sh` directly).
+
+After the driver starts, `start_live.sh` waits `LIVOX_READY_TIMEOUT` seconds
+(25 by default) for a real frame on `/livox/lidar`. If none arrives it prints
+the interface address, route, ARP entry and ping so an empty dashboard is
+explained instead of silent. Set `LIVOX_READY_CHECK=0` to skip that report.
+
+To start the driver by itself instead:
 
 ```bash
 source /opt/ros/melodic/setup.bash
-# Start your existing Livox driver exactly as before, e.g.:
-# roslaunch livox_ros_driver livox_lidar_msg.launch
+./scripts/start_live.sh                 # same driver, standalone
+./scripts/start_live.sh --dry-run       # print the resolved addresses/config
+```
+
+Or keep using the original launch file, after updating its JSON to the new
+addresses:
+
+```bash
+source /opt/ros/melodic/setup.bash
+source ~/ws_livox/devel/setup.bash
+roslaunch livox_ros_driver2 rviz_MID360s.launch
 ```
 
 Do not start a second driver. RViz can run at the same time as before:
@@ -797,6 +847,7 @@ drifts on long loops, which is why FAST-LIO2 stays a first-class option.
 ```bash
 # everything (backend + tunnel + bridge + SLAM + DEM)
 ./scripts/start_all.sh
+./scripts/start_all.sh --live         # plus the Livox driver, direct sensor stream
 ./scripts/start_all.sh --bag          # plus bag replay (first .bag in repo root)
 ./scripts/start_all.sh /path/to/x.bag # plus replay of a specific bag
 ./scripts/start_all.sh --bag=/path/to/x.bag
@@ -806,6 +857,7 @@ drifts on long loops, which is why FAST-LIO2 stays a first-class option.
 
 # components individually
 ./scripts/start_web.sh                # dashboard + Cloudflare tunnel
+./scripts/start_live.sh               # Livox MID-360S driver (live /livox/lidar)
 ./scripts/start_bridge.sh             # live point cloud (tcp 8765)
 ./scripts/start_slam.sh               # SLAM + exporter (tcp 8766)
 ./scripts/start_dem.sh                # incremental DEM worker
@@ -883,6 +935,15 @@ the full cloud — a 167k-point/frame bag still runs at ~10 fps.
 | `DEM_RESOLUTION` | `0.5` | DEM cell size (m) |
 | `LIDAR_DEM_DIR` | `/tmp/lidar_dem` | exports directory |
 | `LIDAR_BAG_DIR` | `~/sensor_recording` | root a bare `--file` picks the newest dated folder from |
+| `LIVOX_IP` | `10.77.77.193` | MID-360S address used by `--live` |
+| `LIVOX_HOST_IP` | `10.77.77.5` | host address on the LiDAR Ethernet link |
+| `LIVOX_HOST_CIDR` | `10.77.77.5/24` | full host address/prefix when it is not a /24 |
+| `LIVOX_IFACE` | auto | Ethernet interface used by `--live` (`enp0s31f6` here) |
+| `LIVOX_SETUP_NET` | `1` | `0` skips the IP/ping setup in `start_live.sh` |
+| `LIVOX_NM_UNMANAGE` | `1` | `0` leaves NetworkManager managing the LiDAR interface |
+| `LIVOX_READY_TIMEOUT` | `25` | seconds `start_live.sh` waits for a real `/livox/lidar` frame |
+| `LIVOX_READY_CHECK` | `1` | `0` disables the frame-readiness report |
+| `LIVOX_START_DRIVER` | `1` | `0` reuses an already-running Livox driver |
 | `LIDAR_FOLLOW` | auto | `1` stream clips as they arrive, `0` always stitch |
 | `LIDAR_FOLLOW_IDLE` | `30` | follow mode ends after this many s without a new clip |
 | `LIDAR_FOLLOW_WINDOW` | `120` | a clip newer than this selects follow mode automatically |

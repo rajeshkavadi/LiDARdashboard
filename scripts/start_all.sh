@@ -11,7 +11,8 @@
 # installed, this works on a fresh Ubuntu 18.04 machine.
 #
 # Usage:
-#   scripts/start_all.sh                  # dashboard + bridge + SLAM + DEM
+#   scripts/start_all.sh                  # dashboard + bridge + SLAM + DEM (driver already running)
+#   scripts/start_all.sh --live           # ... plus the Livox driver (direct sensor stream)
 #   scripts/start_all.sh --bag            # ... and replay the default bag
 #   scripts/start_all.sh /path/to/x.bag   # ... and replay that bag
 #   scripts/start_all.sh --bag=/path/x.bag
@@ -75,8 +76,9 @@ count_clips() {
 }
 
 usage() {
-  echo "usage: $0 [--bag | --bag=<file> | <file.bag> | --file <dir>] [--help]" >&2
-  echo "  (no argument)       live LiDAR" >&2
+  echo "usage: $0 [--live | --bag | --bag=<file> | <file.bag> | --file <dir>] [--help]" >&2
+  echo "  (no argument)       live LiDAR from an already-running driver" >&2
+  echo "  --live              start the Livox MID-360S driver, then use it directly" >&2
   echo "  --bag               replay the first .bag in $HERE (once)" >&2
   echo "  <file.bag>          replay that bag (also --bag=<file>)" >&2
   echo "  --file <dir>        stitch the .bag files in <dir> into one continuous run" >&2
@@ -86,6 +88,8 @@ usage() {
   echo "  --file=<dir>        a dated folder or its lidar_data/ both work" >&2
   echo "  env: NO_TUNNEL=1 NO_DEM=1 NO_SLAM=1 NO_BRIDGE=1 BAG_LOOP=--loop" >&2
   echo "       LIDAR_FOLLOW=1/0 LIDAR_FOLLOW_IDLE=30 LIDAR_FOLLOW_WINDOW=120" >&2
+  echo "       LIVOX_IP=10.77.77.193 LIVOX_HOST_IP=10.77.77.5 LIVOX_IFACE=enp0s31f6" >&2
+  echo "       LIVOX_NM_UNMANAGE=0 LIVOX_READY_TIMEOUT=25 LIVOX_READY_CHECK=0" >&2
 }
 
 if [ -f /opt/ros/melodic/setup.bash ]; then
@@ -102,12 +106,16 @@ if [ -f /opt/ros/melodic/setup.bash ]; then
 fi
 
 PLAY_BAG=0
+LIVE=0
 BAG_PATH=""
 BAG_DIR=""
 DIR_REQUESTED=0
 FOLLOW_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    --live)
+      LIVE=1
+      ;;
     --follow)
       FOLLOW_ARGS+=(--follow)
       ;;
@@ -156,6 +164,12 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if [ "$LIVE" = "1" ] && [ "$PLAY_BAG" = "1" ]; then
+  echo "start_all: --live cannot be combined with a bag/folder replay" >&2
+  usage
+  exit 2
+fi
+
 BAG_ARGS=()
 if [ "$DIR_REQUESTED" = 1 ]; then
   case "$BAG_DIR" in
@@ -199,15 +213,25 @@ fi
 
 PIDS=()
 BAG_PID=""
+# Stop a process and everything it spawned.  roslaunch is the parent of the
+# actual ROS nodes, so killing only roslaunch can leave a driver/odometry node
+# behind and holding the ROS master or a sensor socket.
+kill_tree() {
+  local pid="$1" sig="$2" child
+  for child in $(pgrep -P "$pid" 2>/dev/null); do
+    kill_tree "$child" "$sig"
+  done
+  kill -"$sig" "$pid" 2>/dev/null || true
+}
 cleanup() {
   for pid in "${PIDS[@]}"; do
-    kill "$pid" 2>/dev/null || true
+    kill_tree "$pid" TERM
   done
   # A component that ignores SIGTERM would keep the port / ROS master busy for
   # the next run, so give everything a moment and then insist.
   sleep 1
   for pid in "${PIDS[@]}"; do
-    kill -9 "$pid" 2>/dev/null || true
+    kill_tree "$pid" KILL
   done
 }
 trap cleanup EXIT INT TERM
@@ -243,7 +267,7 @@ fi
 # ROS nodes: without a master they exit with "Unable to communicate with
 # master", which looks exactly like a dead bridge and an empty dashboard.
 # Reuse a master that is already running, otherwise start one.
-if [ "${NO_SLAM:-0}" != "1" ] || [ "${NO_BRIDGE:-0}" != "1" ] || [ "$PLAY_BAG" = "1" ]; then
+if [ "${NO_SLAM:-0}" != "1" ] || [ "${NO_BRIDGE:-0}" != "1" ] || [ "$PLAY_BAG" = "1" ] || [ "$LIVE" = "1" ]; then
   if ! command -v roscore >/dev/null 2>&1; then
     echo "[start_all] ERROR: ROS not found; source /opt/ros/melodic/setup.bash" >&2
     echo "[start_all]        no ROS component was started." >&2
@@ -274,6 +298,28 @@ if [ "${NO_DEM:-0}" != "1" ]; then
   echo "== DEM worker =="
   "$HERE/scripts/start_dem.sh" &
   PIDS+=("$!")
+fi
+
+# Direct sensor mode: bring up the Livox driver before the bridge and SLAM, so
+# the same topic auto-detection they use for a bag finds /livox/lidar and
+# /livox/imu as soon as they start.
+if [ "$LIVE" = "1" ]; then
+  # start_live.sh is backgrounded, so let it use non-interactive sudo.  Cache
+  # the credentials here first when this script has a terminal.
+  if [ "${LIVOX_SETUP_NET:-1}" != "0" ] && [ "$(id -u)" != "0" ] \
+     && ! sudo -n true 2>/dev/null && [ -t 0 ]; then
+    echo "== network setup needs sudo (assigns ${LIVOX_HOST_CIDR:-10.77.77.5/24}) =="
+    sudo -v || true
+  fi
+  echo "== live LiDAR driver =="
+  "$HERE/scripts/start_live.sh" &
+  LIVE_PID="$!"
+  PIDS+=("$LIVE_PID")
+  sleep 2
+  if ! kill -0 "$LIVE_PID" 2>/dev/null; then
+    echo "[start_all] ERROR: the Livox driver failed to start; see the [live] messages above" >&2
+    exit 1
+  fi
 fi
 
 # Playback goes first so its topics exist before the ROS nodes look for them.
@@ -323,6 +369,9 @@ if [ -n "$BAG_PID" ]; then
     echo "[start_all] bag finished; stopping the dashboard, bridge, SLAM and DEM"
   fi
   exit 0
+fi
+if [ "$LIVE" = "1" ]; then
+  echo "the Livox MID-360S is live; everything runs until Ctrl+C"
 fi
 echo "press Ctrl+C to stop everything"
 wait

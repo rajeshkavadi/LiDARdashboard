@@ -1,186 +1,286 @@
-# Livox Mid-360 → FAST-LIO2 → PDAL → DEM → Three.js — diagnosis
+# Livox Mid-360 → FAST-LIO2 → PDAL → DEM worker → Three.js
+## Outdoor validation on recorded data — 2026-12-07
 
-Run: `./scripts/start_all.sh --live`, FAST-LIO2 backend, 2026-12-07 20:05,
-exported to `~/lidar_dem`. **No repository file was modified.** Everything below
-is measured from that run plus the map snapshot saved at `/tmp/map.pcd`
-(8 986 points, taken ~5 min in).
+Nothing is committed or pushed. Files changed: `webapp/dem_service.py`,
+new `tests/test_dem_halo.py` (plus the tracked `.pyc` regenerated as a side
+effect). The live sensor stack was stopped for the bag runs. Outputs were
+written to `~/lidar_dem_bag_*` and `/tmp` — no existing dataset or production
+output was overwritten.
 
 ---
 
-## A. System status
+## 1. Confirmed halo bug and implemented correction
 
-| Item | Result |
-| --- | --- |
-| OS / ROS | Ubuntu 18.04.6, x86_64, 4 cores; ROS Melodic |
-| Live driver | `livox_ros_driver2_node`, xfer_format 0, 10 Hz, SN `ARMCP6B0035693` |
-| `/livox/lidar` | ~10.0 Hz, 19 776–20 256 points/frame, frame `livox_frame` |
-| `/livox/imu` | ~200.9 Hz |
-| SLAM | FAST-LIO2 (`/home/rajesh/pdal_dem/fastlio_ws`), `/cloud_registered` + `/Odometry`, `status: mapping` |
-| Global map | 8 986 points, 8 tiles, trajectory 3.21 m, `dropped_points: 0` |
-| Web/WS | Flask up, 1 WebSocket client connected, 246 MiB sent over 1 231 frames @ 9.9 fps |
-| PDAL | vendored 1.6.0, `pdal_failures: 0`, `dem.error: None` |
-| RAM during run | ~546 MB available, 637 MB swap in use (tight but survived) |
-
-The whole chain — sensor → driver → FAST-LIO2 → exporter → backend → WebSocket —
-is functioning. The failure is confined to the DEM stage.
-
-## B. DEM diagnostics (live)
-
-`/api/status` `dem` block at the end of the run:
-
-```json
-{"batches": 4, "tiles_completed": 3, "ground_points": 0, "width": 0, "height": 0,
- "min_elevation": null, "max_elevation": null, "has_grid": false,
- "status": "processing", "error": null, "reset_count": 1,
- "pdal_version": "pdal 1.6.0 (git-version: Release)", "coordinate_mode": "LOCALIZED"}
-```
-
-`~/lidar_dem` contains **only** `dem_meta.json` (495 B) — no `current.tif`, no
-`ground_points.pcd`, because a 0×0 grid has nothing to write.
-
-So the DEM worker receives data and runs classification, but produces zero ground
-points, therefore never reaches `ready` and never publishes a grid to the
-frontend (the Three.js DEM layer stays empty).
-
-## C. Confirmed bug 1 — halo points replace the queued batch
-
-`process_tile()` (`webapp/dem_service.py`) starts with:
+`process_tile()` used to do:
 
 ```python
 halo = self._halo_points(key)
-if halo is None: halo = points
+if halo is None:
+    halo = points          # only when NO neighbour was pending
 mask = self.classifier.classify(halo)
 ```
 
-`_halo_points()` scans `self.pending` for the 3×3 neighbourhood **including the
-centre key**. But the centre tile's batch was already removed from `pending` by
-`ingest()` / `flush_idle()` before being queued, so it is not there any more. As
-soon as any neighbouring tile still has pending points, `halo is not None` and
-the tile's own batch is silently discarded; the classification result is then
-filtered back to the centre tile and comes back empty.
+`_halo_points()` scans `self.pending` for the 3×3 neighbourhood *including the
+centre key*, but the centre tile's own batch was already popped from `pending`
+when it was queued. So whenever any neighbour still had pending points,
+`halo` was the neighbour-only cloud and the queued batch was silently dropped.
+With 20 m tiles and a map only ~20 m across, that is every tile.
 
-The live map spans x −8.1…+9.1, y −8.8…+10.0 m, i.e. four 20 m DEM tiles
-`(-1,-1) (-1,0) (0,-1) (0,0)` — neighbours are always pending, so this fires on
-essentially every tile. That is exactly the observed `batches: 4`,
-`tiles_completed: 3`, `ground_points: 0`.
-
-Reproduced offline on the real map (same 20 m tiling, same classifier):
-
-| code path | classified ground | centre-tile ground |
-| --- | --- | --- |
-| current (`halo` only) | 2 144 | **0** |
-| fixed (`batch + halo`) | 2 172 | **408** |
-
-Fix: classify `np.vstack([points, halo])` instead of `halo` alone.
-
-## D. Confirmed bug 2 — first observation is permanent (`DemGrid.update()`)
+Correction (`webapp/dem_service.py`):
 
 ```python
-np.fmin.at(self.values, (iy, ix), z)
+halo = self._halo_points(key)
+if halo is not None and halo.shape[0]:
+    combined = np.vstack([points, halo])   # batch ALWAYS first
+else:
+    combined = points
+...
+mask = self.classifier.classify(combined)
+ground = combined[mask]
+# then filtered to the centre tile, exactly as before
 ```
 
-The lowest value ever seen in a cell wins forever, with no observation count and
-no correction path. One spurious low return (multipath, dust, an object passing
-over the ground) permanently dents the surface, and repeated good observations
-can never repair it. Fix: counted running mean per cell with outlier rejection,
-keeping `update()` / `stats()` / `to_bytes()` signatures unchanged.
+The batch is never discarded, the halo is collected separately, both reach
+classification, and the centre-tile filter still keeps halo points out of the
+committed grid. `_halo_points()` now documents that it returns context only.
 
-## E. The bigger problem — SMRF is classifying the ceiling, not the floor
+Also added (diagnostics, no behaviour change): per-tile log line
+`tile (x,y): N batch + M halo = K pts -> G ground (P%)`.
 
-This is independent of the two bugs above and matters more.
+## 2. Regression test
 
-Running the repo's own `GroundClassifier` on the 8 986-point live map:
-2 172 points classified ground in 0.20 s, 0 PDAL failures — but **2 144 of those
-ground points lie at z ≈ +2.0 m**, not at the floor.
+`tests/test_dem_halo.py` (4 tests, no ROS, no PDAL, no backend):
 
-Plane fits on the snapshot:
+| test | asserts |
+| --- | --- |
+| `test_queued_batch_reaches_classifier_with_pending_neighbour` | with a pending neighbour, classification receives `batch + halo`, every batch point is present, ground > 0, status `ready` |
+| `test_batch_classified_when_no_neighbour_is_pending` | bare batch still classified |
+| `test_neighbour_ground_is_not_committed_to_this_tile` | halo returns never enter the centre tile's grid |
+| `test_no_ground_status_is_distinct_from_processing` | a tile that classifies nothing yields `no_ground`, not `processing` |
 
-| surface | points | height | tilt | residual σ | range |
-| --- | --- | --- | --- | --- | --- |
-| dominant plane | 5 380 | **z = +1.98 m** | 0.36° | 0.017 m | 0.6–10.6 m |
-| secondary plane | 321 | z = +1.00 m | 0.06° | 0.058 m | 1.6–11.0 m |
-| floor candidate | 401 | z = −0.06 m | 2.85° | 0.154 m | 0.3–5.2 m |
+```
+$ python3 -m unittest discover -s tests -v
+test_batch_classified_when_no_neighbour_is_pending ... ok
+test_neighbour_ground_is_not_committed_to_this_tile ... ok
+test_no_ground_status_is_distinct_from_processing ... ok
+test_queued_batch_reaches_classifier_with_pending_neighbour ... ok
+Ran 4 tests in 3.081s — OK
+```
 
-Map extent 17.1 × 18.9 × 6.9 m; vertical occupancy is overwhelmingly 1.5–2.5 m
-(6 203 of 8 986 points) and almost nothing below −1.0 m.
+Run against the pre-fix module (`git show HEAD:webapp/dem_service.py`), the same
+scenario gives:
 
-Why SMRF picks the ceiling: it works from a minimum surface. Over 1 m cells,
+```
+baseline: classified rows = 30  expected 70
+baseline: batch points present in classification: False
+baseline: ground_points = 0  grid width = 0
+```
 
-- **45 %** of cells have their *lowest* return above 1.5 m,
-- 59 % above 0.8 m,
-- only **13 %** have any return below 0.3 m.
+So the regression test does fail on the original implementation and passes on
+the fix.
 
-With `--smrf-window 18.0 --smrf-threshold 0.3 --smrf-cell 1.0`, the morphological
-opening smooths the sparse low returns away and the reference surface settles at
-≈2 m, so the dense plane there is labelled ground and the real floor is rejected
-as too far below it.
+## 3. DEM status reporting
 
-The floor is barely sampled because of geometry: a thin, grazing-incidence band
-(0.3–5.2 m range, 401 points). A Mid-360 has a −7°…+52° vertical FOV, so a floor
-close to the sensor height falls outside the lower edge, while the surface above
-it is sampled densely.
+The worker used to sit on `"processing"` forever when nothing was classified.
+Statuses are now meaningful and additive (existing keys unchanged, so the
+existing API and the JS that just upper-cases `dem.status` keep working):
 
-### What this means for the mounting question
+| status | meaning |
+| --- | --- |
+| `idle` | nothing received yet |
+| `processing` | a batch is queued/running |
+| `ready` | grid holds ground and is being published |
+| `no_ground` | batches processed, zero ground points — the old live-run signature |
+| `pdal_failure` | PDAL errored on the last batch (numpy fallback used) |
+| `error` | processing exception (tile/loop) — unchanged |
 
-The z axis itself is **not** rotated: the IMU reads a clean 1.00 g almost entirely
-on +z (0.997, 1.012, 1.015, 1.005) and the dense plane's tilt is 0.36°, so the
-world frame is level and gravity-aligned. There is no gross coordinate-frame or
-gravity-sign error.
+Added to `/api/status` → `dem` and to `dem_meta.json`: `points_received`,
+`points_classified`, `ground_ratio`, `batches_no_ground`,
+`batches_pdal_failed`, `tiles_skipped`, `queue`, `pending_points`,
+`ground_filter`, `pdal_failures`, `has_grid`.
 
-But the map implies the sensor origin sits ~6 cm above a surface, with a flat
-plane 2.0 m above it. Two readings fit that:
+Note: the frontend status dot only highlights `PROCESSING/IDLE/ERROR/OFFLINE`,
+so `NO GROUND` and `PDAL FAILURE` display as plain text. Renderer untouched.
 
-1. **Sensor is low** — lying on the floor / a low platform of a ~2.06 m room. Then
-   the 2.0 m plane is the ceiling, the floor is the grazing 401-point plane, and
-   the DEM offset is a *scene sampling* problem: the DEM must not be built from a
-   cloud where the floor is visible in only 13 % of cells.
-2. **Sensor is ~2 m up** (pole/head height) and the plane at +2.0 m is the floor —
-   which would mean the map z axis is inverted relative to gravity, contradicting
-   the IMU reading, and would point at a FAST-LIO2 frame/sign problem.
+## 4. Why the indoor test could not validate this pipeline
 
-Only physical mounting facts can separate these, so this is the one open item:
-**height above the ground, tilt, and whether it is upright or tilted down**.
+Three independent reasons, all measured earlier:
 
-## F. Other checks (no action needed)
+1. **Geometry, not parameters.** In the room, 45 % of 1 m cells had their
+   lowest return above 1.5 m and only 13 % had any return below 0.3 m. SMRF
+   builds a minimum surface; with the floor visible in 13 % of cells, that
+   surface settles at ≈ 2.0 m and the dense plane there (σ = 1.7 cm) is
+   labelled ground. That is correct behaviour for a ceiling.
+2. **No terrain to be right about.** The room has two horizontal surfaces 2 m
+   apart. Any ground filter must pick one; whichever it picks, the result
+   says nothing about road/terrain classification.
+3. **Halo bug dominated it.** 4 batches → 0 ground points, so the indoor run
+   never even reached the rasterisation stage.
 
-- **Exporter limits are not the problem.** `max_voxels` 2 000 000, actual 8 986
-  voxels (0.45 %); `max_points` 6 000 000, `dropped_points: 0`. Not raised.
-- **Performance is fine.** 10 Hz in, ~20 k points/frame, PDAL classify 0.20 s for
-  ~9 k points, 4 batches in 5 min, WebSocket streaming at 9.9 fps. The DEM's low
-  batch count is throughput of *input*, not CPU: the map only ever held 9 k
-  points because the sensor was nearly stationary (trajectory 3.21 m).
-- **DEM never reaches `ready` when ground is empty**, so `status` stays
-  `"processing"` — no separate state for "processing but producing nothing".
+Tuning SMRF to force a floor DEM indoors would fit the room, not the target.
 
-## G. Changes made
+## 5. Outdoor bag metadata
 
-**None.** The repository is untouched; only `/tmp/map.pcd` and
-`/home/rajesh/lidar_dem/dem_meta.json` were produced by the run.
+| bag | size | duration | topics | usable? |
+| --- | --- | --- | --- | --- |
+| `/home/rajesh/pdal_dem/OutdoorRoad_cut1.bag` | 3.1 GB | 45.27 s | `/mid360/livox/lidar` 453 PointCloud2 (10 Hz), `/mid360/livox/imu` 9055 Imu (200 Hz), plus `/avia/livox/*`, `/ouster/*`, `/gnss_pose` | **yes** |
+| `/home/rajesh/pdal_dem/demo1.bag` | 517 MB | 10.0 s | `/livox/lidar` 101 PointCloud2 only | **no — no IMU at all**, so FAST-LIO2 cannot initialize |
 
-Authorised and ready to apply, in this order:
+Playback used the repository's existing path, no new procedure invented:
+`scripts/play_bag.sh <bag> <topic remaps>` (driven by `scripts/start_all.sh
+<bag>`), with `BAG_TOPICS` restricted to the Mid-360 topics and
+`/mid360/livox/lidar:=/livox/lidar`, `/mid360/livox/imu:=/livox/imu` so the
+existing `mid360_slam_web.launch` wiring (`livox_pc2_to_custom.py` →
+`/livox/lidar_custom`, `imu_topic: /livox/imu`) is used unmodified.
 
-1. `process_tile()`: classify the tile's own batch together with the halo
-   (section C). Verified offline to turn 0 ground points into 408 for one tile.
-2. `DemGrid.update()`: counted running mean with outlier rejection (section D).
-3. Unit test that fails on the current `process_tile()` — neighbour pending points
-   must not displace the queued batch.
-4. PDAL error surfacing (`_pdal_mask` already records `last_error` /
-   `pdal_failures`; expose them in the exported metadata and the `/dem` block).
-5. Extra status metrics: points received vs dropped, last batch size, ground
-   ratio, batches with zero ground, per-tile lag.
+Two harness details worth knowing: `play_bag.sh` treats `-d` as its own
+`--folder` flag (use `--delay=3`), and a stale `rosmaster` from a previous run
+makes `roslaunch` abort with `run_id ... does not match` — the bag runs used an
+isolated master on `:11312`.
 
-Not authorised, so only reported: SMRF parameters / a height band, a DEM ROI, and
-any change to the FAST-LIO2 frame.
+The bridge accepted the bag's PointCloud2, i.e. it carries the `timestamp`
+field FAST-LIO2 needs.
 
-## H. Remaining issues and next steps
+## 6. Original vs corrected pipeline (identical input)
 
-1. **Answer the mounting question** (height, tilt) — it decides whether section E
-   is a scene-coverage problem or a frame problem. Everything else is already
-   actionable.
-2. Apply fixes 1–3, re-run live, and check `dem_meta.json`: `ground_points > 0`,
-   `width/height > 0`, and `min/max_elevation` near the floor height rather than
-   ±2 m.
-3. If the ceiling is still selected after the fixes, the fix belongs in the input
-   (a height band or ROI relative to the map origin), not in PDAL.
-4. Re-test with some movement: at 3.2 m of trajectory the map holds only 9 k
-   points, which is too sparse for a 20 m tile and 1 m SMRF cells.
+Live run through the corrected stack (45 s bag, 10 Hz):
+
+```
+dem: 17 batches, 13 tiles, 27 336 ground points, grid 168×167 @0.5 m,
+     elevation -12.84 … +15.43 m, status "ready", pdal_failures 0
+map: 138 305 points, 105 tiles, trajectory 46.6 m / 214 poses, dropped 0
+```
+
+For the A/B comparison both versions were fed the *same* exported map
+(`/tmp/bag_map_fixed.pcd`, 138 305 points) through the real
+`ingest → flush_idle → process_tile → write_exports` path
+(`/tmp/offline_dem.py`), so only the bug differs:
+
+| metric | A: original (HEAD) | B: corrected |
+| --- | --- | --- |
+| input points | 138 305 | 138 305 |
+| batches / tiles processed | 32 / 57 | 32 / 57 |
+| **ground points** | **3 892** | **20 391** |
+| ground % of input | 2.81 % | 14.74 % |
+| tiles with zero ground | many (unlogged) | 0 |
+| grid | 301×300 | 295×298 |
+| filled cells | 1 993 (2.2 %) | 5 438 (6.2 %) |
+| elevation range | −34.86 … +47.75 m | −14.63 … +42.19 m |
+| `current.tif` written | **no** | **yes, 664 668 B** |
+| classify time | 0.23 s | 3.26 s |
+| rasterise time | 0.01 s | 0.12 s |
+
+The fix is worth **5.2× more ground points and an actual GeoTIFF**. Baseline's
+0.23 s is not efficiency — it is classifying 30-point neighbour clouds instead
+of the data.
+
+## 7. DEM quality — the surface is not yet a terrain DEM
+
+This is the important negative result. A non-empty DEM is not a correct DEM.
+
+Classified ground on the bag map:
+
+```
+ground z:  p1 -8.40  p25 -1.57  median -0.13  p75 +5.26  p99 +11.27 m
+map extent: 188.6 x 169.8 x 117.2 m
+```
+
+A road surface should be a narrow band. A 19 m spread of "ground" is not.
+
+**Tile seams are severe.** Comparing the median ground elevation of adjacent
+20 m tiles:
+
+```
+adjacent-tile offsets: median 3.17 m, p90 9.34 m, max 26.80 m, 84% > 1 m
+worst tiles: (5,-1) z=+36.5 from 11 points, (4,-2) z=+30.5 from 34 points,
+             (0,4) z=-12.5 from 1 point
+cell-to-cell neighbour dz: median 0.17 m, p95 0.71 m, p99 1.25 m, max 6.38 m
+```
+
+You can see it in `~/lidar_dem_bag_fixed_offline/dem_preview.png`: rectangular
+blocks at the 20 m tile grid, each at its own elevation. 107 of 5 437 cells sit
+more than 8 m above the local terrain level.
+
+**Cause is input density, not the classifier.** The map holds 138 305 points
+over roughly 188 × 170 m ≈ **0.004 points per 1 m cell** — the SMRF window
+(1 m cells, 18 m window) needs many points per cell. Most tiles therefore
+contain 8–100 points, and SMRF's minimum surface becomes noise. The
+downsampling happens before the DEM ever sees the data: `point_filter_num: 3`,
+`filter_size_surf/map: 0.3 m` in the launch, and the bridge's 0.15 m voxel grid.
+That is a configuration/density issue on the map, not a DEM-logic bug, and
+changing it is not authorised at this stage.
+
+So: the pipeline is **mechanically validated outdoors** (bag → SLAM → map →
+DEM worker → GeoTIFF, with the correct number of tiles and no crashes), but the
+**elevation surface is not yet trustworthy** and must not be used as a terrain
+product.
+
+### Output locations
+
+- Corrrected, from the live bag run: `~/lidar_dem_bag_fixed/`
+  (`current.tif` 12.5 KB, `ground_points.pcd`, `dem_meta.json`)
+- Corrected, full offline pass: `~/lidar_dem_bag_fixed_offline/`
+  (`current.tif` 664 668 B, `ground_points.pcd`, `dem_meta.json`,
+  `run_summary.json`, `quality.json`, `dem_preview.png`)
+- Baseline: `~/lidar_dem_bag_baseline/` (no GeoTIFF, as shown above)
+
+## 8. Coordinate-frame assessment
+
+No transformation was introduced and FAST-LIO2 was not modified.
+
+- **Z is gravity-aligned.** The bag's IMU averages
+  `(0.053, -0.013, 1.019) g`, |a| = 1.02 g — 200 Hz, median dt 4.9 ms,
+  `frame_id livox_frame`. Gravity is essentially all on +z, tilt ≈ 3°.
+- **The map frame is the first IMU pose**: FAST-LIO2 initializes orientation
+  from the gravity vector at startup, so world z *is* up for this bag.
+- **The bag carries enough IMU to establish vertical alignment** (9055 messages
+  at 200 Hz for the Mid-360).
+- **The DEM worker assumes z is elevation** — `DemGrid.update()` bins on
+  `points[:,0:2]` and takes `points[:,2]` as height. That assumption is
+  consistent with the frame, so no gravity-alignment step is required before
+  mounting the sensor at an angle.
+- `coordinate_mode` stays `LOCALIZED`: x/y are metres from the map origin, no
+  CRS, no georeferencing. The bag's `/gnss_pose` was deliberately not fused.
+
+## 9. Memory and performance
+
+| observation | value |
+| --- | --- |
+| RAM with live stack stopped | 980 MB → 1023 MB available of 3733 MB |
+| swap during the live sensor run | 999 MB used of 2047 MB |
+| biggest consumer | Firefox: 643 + 445 + 282 MB ≈ 1.4 GB (Three.js dashboard client) |
+| FAST-LIO2 (`fastlio_mapping`) | ~140 MB RSS |
+| `livox_pc2_to_custom.py` (python2) | ~78 MB |
+| DEM worker | modest — accumulates per-tile point lists, bounded by `max_pending_points` (3 M) and `max_ground_points` (1.5 M); no growth observed across 17 batches |
+| map cap | 2 000 000 voxels configured, 138 305 used (6.9 %), `dropped_points: 0` |
+
+No leak found in the DEM worker; the memory pressure is the browser plus an
+unrelated 3.1 GB bag being read. The DEM is not the bottleneck — 3.26 s of
+classification for 32 batches, rasterisation 0.12 s.
+
+## 10. Remaining issues and recommended next steps
+
+1. **Density before parameters.** The DEM cannot work at 0.004 points/m².
+   Mail the bridge/Fast-LIO downsampling (`point_filter_num`, `filter_size_*`,
+   exporter voxel 0.15 m) or feed the DEM the raw registered cloud, and measure
+   points per 1 m cell again. Target ≳ 20–50 points/m² on the ground.
+2. **Per-tile seams.** Even with density, per-tile SMRF at 20 m tiles with an
+   18 m window and a halo of *pending* points only will leave steps. Options
+   (not implemented): larger tiles, a guaranteed halo from already-processed
+   data, or one global classification pass per region.
+3. **Small-tile policy.** 25 tiles were skipped (<30 points) and 4 PDAL
+   failures fell back to numpy. With dense data this disappears; the new
+   `tiles_skipped` / `batches_pdal_failed` counters now report it.
+4. **`demo1.bag` is unusable** for SLAM validation — PointCloud2 only, no IMU.
+5. **Elevation accumulation is still first-observation-wins**
+   (`np.fmin.at`). Left untouched per your Phase 8; it is the next thing to
+   change once density is fixed.
+6. **Verify the surface against something.** Once density is adequate, compare
+   the DEM heights against the bag's `/gnss_pose` or surveyed points before
+   trusting it.
+
+### What you should do next
+
+Fix density first (step 1) and re-run this same bag: the A/B harness
+(`/tmp/offline_dem.py`) makes that a two-minute repeatable check, and the metric
+that matters is "points per 1 m cell", not "ground points".

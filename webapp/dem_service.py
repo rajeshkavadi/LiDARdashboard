@@ -385,6 +385,12 @@ class DemService(object):
         self.processed_tiles = set()
         self.ground_points = 0
         self.batches = 0
+        # diagnostics: distinguish "no ground found" from "never processed"
+        self.points_received = 0
+        self.points_classified = 0
+        self.no_ground_batches = 0
+        self.pdal_failed_batches = 0
+        self.skipped_tiles = 0
         self.ground_buffer = []      # recent ground points for export
         self.ground_buffer_points = 0
         self.dirty = None
@@ -427,6 +433,20 @@ class DemService(object):
             "pdal_version": self.classifier.version,
             "error": self.classifier.last_error or self.error,
             "updated_at": time.time(),
+            # diagnostics (additive; existing keys are unchanged)
+            "points_received": self.points_received,
+            "points_classified": self.points_classified,
+            "ground_ratio": (self.ground_points /
+                             float(self.points_classified)
+                             if self.points_classified else None),
+            "batches_no_ground": self.no_ground_batches,
+            "batches_pdal_failed": self.pdal_failed_batches,
+            "tiles_skipped": self.skipped_tiles,
+            "queue": len(self.processing),
+            "pending_points": self.pending_points,
+            "ground_filter": ("pdal" if self.classifier.pdal
+                              else "numpy-fallback"),
+            "pdal_failures": self.classifier.pdal_failures,
         }
         self._post("/internal/dem/status", json.dumps(payload).encode("utf-8"),
                    "application/json")
@@ -520,6 +540,8 @@ class DemService(object):
         points = points[np.isfinite(points).all(axis=1)]
         if points.shape[0] == 0:
             return
+        with self.lock:
+            self.points_received += int(points.shape[0])
         self.ingest(points)
 
     def ingest(self, points):
@@ -583,6 +605,10 @@ class DemService(object):
             while not self.stop.is_set():
                 with self.lock:
                     if not self.processing:
+                        # Nothing queued: report what the finished batches
+                        # achieved instead of staying on "processing" forever.
+                        if self.status == "processing":
+                            self.status = self._settled_status()
                         break
                     key, points = self.processing.pop(0)
                 try:
@@ -591,8 +617,21 @@ class DemService(object):
                     self.error = "tile %s failed: %s" % (key, exc)
                     self.status = "error"
 
+    def _settled_status(self):
+        """Status once the queue is empty (never invent a "ready" grid)."""
+        if self.ground_points > 0:
+            return "ready"
+        if self.batches > 0:
+            return "no_ground"
+        return "idle"
+
     def _halo_points(self, key):
-        """Centre tile plus its 3x3 neighbourhood, used for classification."""
+        """Points of the 3x3 neighbourhood that are still pending.
+
+        This is *context* for the classifier only.  The tile's own queued batch
+        is not in ``pending`` any more (it was popped when it was queued), so a
+        result here must never stand in for the batch.
+        """
         tile = self.args.tile_size
         with self.lock:
             chunks = []
@@ -610,20 +649,36 @@ class DemService(object):
         return halo
 
     def process_tile(self, key, points):
-        halo = self._halo_points(key)
+        """Classify a tile's own batch together with its neighbourhood halo.
+
+        The queued batch is ALWAYS included: neighbouring pending points are
+        collected separately and appended as context, they never replace it.
+        """
         self.status = "processing"
-        if halo is None:
-            halo = points
-        if halo.shape[0] < 30:
+        halo = self._halo_points(key)
+        halo_count = 0
+        if halo is not None and halo.shape[0]:
+            combined = np.vstack([points, halo])
+            halo_count = int(halo.shape[0])
+        else:
+            combined = points
+        if combined.shape[0] < 30:
+            self.skipped_tiles += 1
             return
-        mask = self.classifier.classify(halo)
-        ground = halo[mask]
+        failures_before = self.classifier.pdal_failures
+        mask = self.classifier.classify(combined)
+        self.points_classified += int(combined.shape[0])
+        ground = combined[mask]
         tile = self.args.tile_size
         centre = ((np.floor(ground[:, 0] / tile).astype(np.int64) == key[0]) &
                   (np.floor(ground[:, 1] / tile).astype(np.int64) == key[1]))
         ground = ground[centre]
         self.batches += 1
         self.processed_tiles.add(key)
+        print("[dem] tile %s: %d batch + %d halo = %d pts -> %d ground (%.1f%%)"
+              % (key, points.shape[0], halo_count, combined.shape[0],
+                 ground.shape[0],
+                 100.0 * ground.shape[0] / combined.shape[0]))
         if ground.shape[0]:
             self.ground_points += ground.shape[0]
             self.ground_buffer.append(ground)
@@ -645,6 +700,11 @@ class DemService(object):
                                       max(self.dirty[3], bbox[3]))
                     if self.status != "error":
                         self.status = "ready"
+        else:
+            self.no_ground_batches += 1
+        if self.classifier.pdal_failures > failures_before:
+            self.pdal_failed_batches += 1
+            self.status = "pdal_failure"
         self.broadcast()
         self._maybe_export()
 
@@ -693,6 +753,13 @@ class DemService(object):
             "ground_points": self.ground_points,
             "tiles_completed": len(self.processed_tiles),
             "batches": self.batches,
+            "batches_no_ground": self.no_ground_batches,
+            "batches_pdal_failed": self.pdal_failed_batches,
+            "tiles_skipped": self.skipped_tiles,
+            "points_received": self.points_received,
+            "points_classified": self.points_classified,
+            "status": self.status,
+            "has_grid": bool(self.grid.width and self.ground_points),
             "ground_classifier": self.classifier.version,
             "updated_at": time.time(),
             "note": ("Local SLAM map frame; X/Y are relative metres from the "
@@ -729,11 +796,16 @@ class DemService(object):
             self.processed_tiles = set()
             self.ground_points = 0
             self.batches = 0
+            self.points_received = 0
+            self.points_classified = 0
+            self.no_ground_batches = 0
+            self.pdal_failed_batches = 0
+            self.skipped_tiles = 0
             self.ground_buffer = []
             self.ground_buffer_points = 0
             self.dirty = None
             self.need_full = True
-            self.status = "ready"
+            self.status = "idle"
         self.broadcast(force=True)
         self.push_status()
 

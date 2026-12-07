@@ -5,9 +5,10 @@
 #   builtin  (default) portable ICP odometry (numpy/scipy only, no build)
 #   fastlio2           FAST-LIO2 launched from a workspace that already has it:
 #                      the build inside this checkout (slam_ws) when present,
-#                      otherwise the backup in ~/ws_livox. Starts the
-#                      PointCloud2 -> CustomMsg converter, laserMapping and the
-#                      exporter (mid360_slam_web.launch).
+#                      otherwise ~/mx_ws or the backup in ~/ws_livox. Starts the
+#                      PointCloud2 -> CustomMsg converter with the message
+#                      package that binary was built against, laserMapping and
+#                      the exporter (mid360_slam_web.launch).
 #   external           FAST-LIO2 / Point-LIO / LIO-SAM / DLIO already running;
 #                      only the exporter is started, and it auto-detects the
 #                      odometry and registered-cloud topics.
@@ -18,7 +19,7 @@
 # Environment:
 #   SLAM_BACKEND   "builtin" (default), "fastlio2" or "external"
 #   FASTLIO_WS     explicit FAST-LIO2 workspace (default: this checkout's
-#                  slam_ws if it has a build, then ~/ws_livox)
+#                  slam_ws if it has a build, then ~/mx_ws, then ~/ws_livox)
 #   LIDAR_TOPIC    point cloud topic (default: /livox/lidar for fastlio2,
 #                  auto-detect for the other backends)
 #   IMU_TOPIC      IMU topic (default: auto-detect)
@@ -26,6 +27,12 @@
 set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
+
+# Jetson Nano: OpenBLAS otherwise guesses the wrong ARM core and Python dies
+# with SIGILL. Only set it on ARMv8 so x86 hosts are untouched.
+case "$(uname -m 2>/dev/null)" in
+  aarch64|arm64) export OPENBLAS_CORETYPE="${OPENBLAS_CORETYPE:-ARMV8}" ;;
+esac
 
 if [ -f /opt/ros/melodic/setup.bash ]; then
   # ROS's setup.sh forwards "$@" to _setup_util.py, so our own arguments (a bag
@@ -78,7 +85,8 @@ trap cleanup EXIT INT TERM
 
 if [ "$BACKEND" = "fastlio2" ]; then
   # Pick the first workspace that actually has the FAST-LIO2 binary: an
-  # explicit FASTLIO_WS/LIVOX_WS, this checkout's slam_ws, then ~/ws_livox.
+  # explicit FASTLIO_WS/LIVOX_WS, this checkout's slam_ws, ~/mx_ws, then
+  # ~/ws_livox.
   # shellcheck source=scripts/fastlio2_ws.sh
   source "$HERE/scripts/fastlio2_ws.sh"
   if ! FASTLIO_WORKSPACE="$(fastlio2_find_workspace "$HERE")"; then
@@ -87,18 +95,20 @@ if [ "$BACKEND" = "fastlio2" ]; then
       [ -n "$_ws" ] || continue
       echo "start_slam:   $_ws/devel/lib/fast_lio/fastlio_mapping" >&2
     done < <(fastlio2_workspace_candidates "$HERE")
-    echo "start_slam: build it in this checkout (slam_ws) or in ~/ws_livox:" >&2
+    echo "start_slam: build it in this checkout (slam_ws) or in ~/mx_ws / ~/ws_livox:" >&2
     echo "start_slam:   cd <workspace> && source /opt/ros/melodic/setup.bash" >&2
     echo "start_slam:   catkin_make && source devel/setup.bash" >&2
     echo "start_slam: or point FASTLIO_WS at a built workspace." >&2
     exit 2
   fi
   unset _ws
+  FASTLIO_MSG_PKG="$(fastlio2_msg_package "$FASTLIO_WORKSPACE")"
   if ! command -v roslaunch >/dev/null 2>&1; then
     echo "start_slam: roslaunch not found; source /opt/ros/melodic/setup.bash" >&2
     exit 2
   fi
   echo "[slam] backend: FAST-LIO2 (workspace: $FASTLIO_WORKSPACE)"
+  echo "[slam] FAST-LIO2 message package: $FASTLIO_MSG_PKG"
   # shellcheck disable=SC1090
   source "$FASTLIO_WORKSPACE/devel/setup.bash"
   # A catkin setup.bash rebuilds ROS_PACKAGE_PATH from its own workspace, so put
@@ -107,7 +117,8 @@ if [ "$BACKEND" = "fastlio2" ]; then
   export ROS_PACKAGE_PATH="$HERE/slam_ws/src:${ROS_PACKAGE_PATH:-}"
 
   FASTLIO_ARGS=("map_port:=$MAP_PORT"
-                "backend_name:=${SLAM_NAME:-$BACKEND}")
+                "backend_name:=${SLAM_NAME:-$BACKEND}"
+                "custom_msg_pkg:=$FASTLIO_MSG_PKG")
   if [ -n "${LIDAR_TOPIC:-}" ]; then
     FASTLIO_ARGS+=("input_topic:=$LIDAR_TOPIC")
   fi

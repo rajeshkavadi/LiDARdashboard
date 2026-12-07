@@ -777,7 +777,7 @@ Any backend that publishes the usual ROS contracts works:
 | Backend | Status | Notes |
 |---|---|---|
 | `lidar_odometry.py` (bundled, default) | works out of the box | numpy/scipy ICP + IMU deskew; no build, no network |
-| FAST-LIO2 | `SLAM_BACKEND=fastlio2` | auto-picks this checkout's `slam_ws` build if present, otherwise `~/ws_livox`, then launches converter + FAST-LIO2 + exporter |
+| FAST-LIO2 | `SLAM_BACKEND=fastlio2` | auto-picks this checkout's `slam_ws` build if present, then `~/mx_ws`, then `~/ws_livox`; the converter uses the same Livox message package (`livox_ros_driver` or `livox_ros_driver2`) the selected binary was built against |
 | FAST-LIO2 (already running) | drop-in | set `SLAM_BACKEND=external`, run FAST-LIO2 yourself |
 | Point-LIO / LIO-SAM / DLIO | drop-in | same contract: `nav_msgs/Odometry` + registered `PointCloud2` |
 
@@ -813,8 +813,8 @@ drifts on long loops, which is why FAST-LIO2 stays a first-class option.
 ./scripts/play_bag.sh --folder DIR    # stitch every .bag in DIR, play it once
 ./scripts/play_bag.sh --folder DIR --follow  # play clips as they land
 
-# use FAST-LIO2 instead of the bundled odometry: the build in this checkout's
-# slam_ws is tried first, ~/ws_livox is the backup
+# use FAST-LIO2 instead of the bundled odometry: this checkout's slam_ws is
+# tried first, then ~/mx_ws, then ~/ws_livox
 SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
 
 # force a particular FAST-LIO2 workspace (must contain devel/setup.bash and
@@ -877,7 +877,7 @@ the full cloud — a 167k-point/frame bag still runs at ~10 fps.
 | Variable | Default | Meaning |
 |---|---|---|
 | `SLAM_BACKEND` | `builtin` | `builtin`, `fastlio2` or `external` |
-| `FASTLIO_WS` | auto | explicit workspace for `fastlio2`; default tries this checkout's `slam_ws`, then `~/ws_livox` |
+| `FASTLIO_WS` | auto | explicit workspace for `fastlio2`; default tries this checkout's `slam_ws`, then `~/mx_ws`, then `~/ws_livox` |
 | `SLAM_NAME` | = backend | label shown in the dashboard |
 | `DESKEW` | `1` | per-point motion compensation |
 | `DEM_RESOLUTION` | `0.5` | DEM cell size (m) |

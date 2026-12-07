@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python2
 # -*- coding: utf-8 -*-
 """Built-in LiDAR odometry node (portable fallback for FAST-LIO2).
 

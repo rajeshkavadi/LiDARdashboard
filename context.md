@@ -1352,3 +1352,199 @@ it is not part of the runtime fix.)
 - Changes remain uncommitted in both the local repo and the Nano repo, so
   `git diff` / `git status` is the authoritative list of what the fix touched.
 
+---
+
+# 2026-12-07 — `--live` direct MID-360S mode, and why it first produced no frames
+
+## Goal
+
+Add `./scripts/start_all.sh --live` so the dashboard consumes the LiDAR/IMU
+directly from the Livox MID-360S instead of replaying a `.bag`. The sensor moved
+to a new address (`10.77.77.193`); the host laptop uses `10.77.77.5/24` on the
+dedicated Ethernet port (`enp0s31f6`). Existing bag/folder playback must keep
+working unchanged.
+
+## What `--live` does
+
+- `scripts/start_all.sh --live` starts the normal stack (Flask, roscore, DEM,
+  SLAM, bridge) and additionally launches
+  `scripts/start_live.sh` before the bridge/SLAM.
+- A bare `./scripts/start_all.sh` still means "a driver is already running";
+  `--live` explicitly starts the Livox driver.
+- `scripts/start_live.sh`:
+  1. auto-detects the Ethernet interface (fallback `enp0s31f6`);
+  2. brings it up and assigns `LIVOX_HOST_CIDR` (`10.77.77.5/24`);
+  3. writes a runtime config for `LIVOX_IP` (`10.77.77.193`) from
+     `ros_pkg/lidar_web_bridge/config/livox_MID360s_live.json`;
+  4. launches `ros_pkg/lidar_web_bridge/launch/livox_mid360s_live.launch`
+     with `xfer_format=0`, so the driver publishes
+     `sensor_msgs/PointCloud2` on `/livox/lidar` and `sensor_msgs/Imu` on
+     `/livox/imu`, with no RViz.
+- Defaults can be overridden with `LIVOX_IP`, `LIVOX_HOST_IP`,
+  `LIVOX_HOST_CIDR`, `LIVOX_IFACE`, `LIVOX_SETUP_NET`, `LIVOX_START_DRIVER`,
+  `LIVOX_CONFIG_TEMPLATE`, `LIVOX_WS_SETUP`, `LIVOX_LAUNCH`,
+  `LIVOX_NM_UNMANAGE`, `LIVOX_READY_TIMEOUT` and `LIVOX_READY_CHECK`.
+- `scripts/start_all.sh` kill logic is now recursive (`kill_tree`): roslaunch's
+  child nodes were being orphaned on Ctrl-C and holding sockets/ROS names.
+- The external driver config
+  `~/ws_livox/src/livox_ros_driver2/config/MID360s_config.json` was updated to
+  `host 10.77.77.5` / `lidar 10.77.77.193`; the old file is backed up beside it
+  as `MID360s_config.json.bak-20261207`. `recording_scripts/record_sensors.sh`
+  defaults were updated to the same addresses.
+- New/changed files:
+  - `scripts/start_live.sh` (new)
+  - `ros_pkg/lidar_web_bridge/launch/livox_mid360s_live.launch` (new)
+  - `ros_pkg/lidar_web_bridge/config/livox_MID360s_live.json` (new template with
+    `__HOST_IP__` / `__LIDAR_IP__`)
+  - `scripts/start_all.sh`, `README.md`, `recording_scripts/record_sensors.sh`,
+    `ros_pkg/lidar_web_bridge/CMakeLists.txt`
+
+## Incident: driver initialized but no `/livox/lidar` or `/livox/imu`
+
+Symptom from a real `sudo ./scripts/start_all.sh --live` run: network setup and
+ping to `10.77.77.193` succeeded, the driver printed
+`Init livox lidars succ.` / `Init lds lidar successfully!`, but no topics
+appeared and it logged every second:
+
+```
+[2026-12-07 16:07:59.791] [console] [info] Detection lidars failed, Send to lidar failed. [device_manager.cpp] [Detection] [447]
+```
+
+The dashboard and SLAM therefore ran correctly against topics that never
+existed (`frames=0`, `map_voxels=0`).
+
+### Investigation
+
+- The error comes from `Livox-SDK2/sdk_core/device_manager.cpp:Detection()`:
+  the SDK sends its discovery request with
+  `sendto(detection_socket_, ..., 255.255.255.255:56000)`. `byte_send < 0` is
+  the only condition that logs it, i.e. the **send itself failed**, it is not
+  "LiDAR did not answer".
+- `sendto` to `255.255.255.255` returns `ENETUNREACH` when the source interface
+  has lost its address or is down (reproduced in a network namespace: removing
+  the host address makes the same broadcast send fail with errno 101). It is
+  not an `SO_BROADCAST` problem; the SDK sets that correctly.
+- `ufw` is disabled (`/etc/ufw/ufw.conf` `ENABLED=no`), so a firewall was not
+  the cause.
+- The SDK config was not the cause either: the `lidar_configs` array is parsed
+  by the ROS driver for extrinsics/`pcl_data_type` only. The SDK reads the
+  `Mid360s` object and discovers the sensor by broadcast; official MID-360S
+  configs (driver and SDK samples) have exactly the same shape as ours. Adding
+  `lidar_ip` does not remove the need for detection.
+- `journalctl -u NetworkManager` for the run showed the real cause:
+
+  ```
+  16:07:13  carrier connected; auto-activating 'Wired connection 1' (DHCP)
+  16:07:53  DHCPDISCOVER ... interval 14        <- ping still worked
+  16:07:59  dhcp4 request timed out
+  16:07:59  state change: ip-config -> failed (ip-config-unavailable)
+  16:07:59  state change: failed -> disconnected; auto-activating again
+  ```
+
+  NetworkManager manages `enp0s31f6` with a default DHCP profile. When its DHCP
+  transaction timed out (45 s), NM moved the interface through `failed` and
+  re-activation, which flushed the manually added `10.77.77.5/24`. The driver
+  started its discovery at the same instant (`16:07:59.791`) and its broadcast
+  send failed with `ENETUNREACH`; NM then repeated the DHCP cycle every 45 s.
+  So the address was present during the ping and gone when the driver needed
+  it.
+
+### Fix (committed as `bb1a39b`, "live part working")
+
+`scripts/start_live.sh` no longer lets NetworkManager reconfigure the sensor
+port:
+
+- Before configuring the interface it runs
+  `nmcli device set <iface> managed no` (unless `LIVOX_NM_UNMANAGE=0`), so NM
+  cannot deactivate the link or flush the static address.
+- Uses `ip addr replace` instead of `ip addr add`, then re-checks one second
+  later that the address is still present and aborts with a clear message if
+  it vanished.
+- Pings with `-I <iface>` so the check cannot silently go out over Wi-Fi.
+- Reproduces the SDK's discovery broadcast in a small Python check and reports
+  the real errno (`ENETUNREACH`, etc.) before the driver starts, instead of
+  discovering it from a late driver log line.
+- After `roslaunch`, a background readiness check waits
+  `LIVOX_READY_TIMEOUT` (25 s) and reports whether `/livox/lidar` is actually
+  publishing a frame. If not, it prints `ip addr`, `ip route get`, `ip neigh`,
+  and a ping on the interface, plus the usual causes (power/cable, another
+  Livox Viewer/SDK/driver, NM removing the address). `LIVOX_READY_CHECK=0`
+  disables it.
+- `start_all.sh` and `README.md` document the new environment variables and
+  the NetworkManager restore command.
+
+NM management is not restored automatically (the script `exec`s roslaunch); the
+interface stays unmanaged so a restart of the live stack is not raced by DHCP.
+Restore normal wired behaviour with:
+
+```bash
+sudo nmcli device set enp0s31f6 managed yes
+```
+
+## Commands
+
+```bash
+# start the driver and the whole dashboard from the physical sensor
+sudo ./scripts/start_all.sh --live
+
+# driver only (same network/config logic)
+./scripts/start_live.sh
+./scripts/start_live.sh --dry-run
+./scripts/start_live.sh --no-net          # interface already configured
+
+# explicit addresses / interface
+LIVOX_IP=10.77.77.193 LIVOX_HOST_IP=10.77.77.5 LIVOX_IFACE=enp0s31f6 \
+  ./scripts/start_all.sh --live
+
+# leave NetworkManager alone (only if it is not managing the sensor port)
+LIVOX_NM_UNMANAGE=0 ./scripts/start_all.sh --live
+```
+
+Expected successful live startup includes:
+
+```
+[live] NetworkManager no longer manages enp0s31f6
+[live] enp0s31f6 configured with 10.77.77.5/24
+[live] LiDAR reachable at 10.77.77.193
+[live] discovery broadcast from 10.77.77.5 works
+[live] launching livox_mid360s_live.launch ...
+[live] /livox/lidar is publishing frames
+```
+
+## Verification performed
+
+- `bash -n` clean on `start_all.sh` and `start_live.sh`; `--dry-run` resolves
+  the expected interface, addresses, config, launch and topics.
+- The network block was exercised end to end in an isolated network namespace
+  (`unshare -rn`, dummy `enp0s31f6`), including the address-persistence check
+  and the broadcast self-test.
+- The discovery-broadcast Python check succeeds on a working host address and
+  fails with the expected errno when the address is absent.
+- The original driver launch (before the NM fix) was observed to initialize the
+  SDK correctly and then log the detection `sendto` failure; the journal
+  correlation above is from the user's actual run.
+- Not verified in this environment: a full run against the physical sensor
+  (it was disconnected during development). The readiness report now makes that
+  run self-diagnosing.
+
+## If live mode still shows no frames
+
+1. Check the readiness output: does it say `/livox/lidar` is publishing?
+2. `ip -br addr show enp0s31f6` must show `10.77.77.5/24` while the stack runs;
+   `ip route get 10.77.77.193` must use `enp0s31f6`.
+3. `ip neigh show dev enp0s31f6` and `ping -I enp0s31f6 10.77.77.193` must work.
+4. Make sure no Livox Viewer, `livox_lidar_quick_start`, or a second driver is
+   already connected to the sensor; only one client should own it.
+5. Re-check `journalctl -u NetworkManager` for `enp0s31f6` address/DHCP changes.
+6. `rostopic hz /livox/lidar` in a second sourced terminal distinguishes
+   "topic registered but silent" from "topic missing".
+
+## Current state
+
+- Live mode, the NetworkManager fix and the readiness diagnostics are committed
+  in `bb1a39b` ("live part working").
+- Bag and folder playback are untouched: `./scripts/start_all.sh`,
+  `--bag`, `--file` and `--follow` behave as documented above.
+- The LiDAR address is `10.77.77.193`; host address `10.77.77.5/24`; interface
+  `enp0s31f6`.
+

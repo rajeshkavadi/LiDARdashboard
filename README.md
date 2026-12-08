@@ -827,7 +827,7 @@ Any backend that publishes the usual ROS contracts works:
 | Backend | Status | Notes |
 |---|---|---|
 | `lidar_odometry.py` (bundled, default) | works out of the box | numpy/scipy ICP + IMU deskew; no build, no network |
-| FAST-LIO2 | `SLAM_BACKEND=fastlio2` | auto-picks this checkout's `slam_ws` build if present, then `~/mx_ws`, then `~/ws_livox`; the converter uses the same Livox message package (`livox_ros_driver` or `livox_ros_driver2`) the selected binary was built against |
+| FAST-LIO2 | `SLAM_BACKEND=fastlio2` | auto-picks this checkout's `slam_ws` build if present, then `~/mx_ws`, `~/ws_livox`, then any other catkin workspace under `$HOME` that already has `devel/lib/fast_lio/fastlio_mapping` (e.g. `~/pdal_dem/fastlio_ws`); the converter uses the same Livox message package (`livox_ros_driver` or `livox_ros_driver2`) the selected binary was built against |
 | FAST-LIO2 (already running) | drop-in | set `SLAM_BACKEND=external`, run FAST-LIO2 yourself |
 | Point-LIO / LIO-SAM / DLIO | drop-in | same contract: `nav_msgs/Odometry` + registered `PointCloud2` |
 
@@ -841,6 +841,14 @@ The bundled odometry is deliberately small: voxel downsampling, point-to-plane
 free ICP with an Umeyama fit, a local voxel map, and scan deskew from the real
 per-point `timestamp` field plus IMU gyro. It is not a loop-closing SLAM; it
 drifts on long loops, which is why FAST-LIO2 stays a first-class option.
+
+FAST-LIO2 itself is also odometry-only, so the exporter adds an optional
+loop-closure / pose-graph back end
+(`slam_ws/src/lidar_slam_bridge/scripts/loop_closure.py`) on top of it. It
+stores keyframes, verifies revisits with ICP, optimises an SE(3) pose graph,
+and rebuilds the map from corrected poses whenever a loop closes. FAST-LIO2's
+own front end and configuration are untouched. It is on by default for the
+`fastlio2` backend; set `LOOP_CLOSURE=0` to see the raw FAST-LIO2 map.
 
 ### 13.2 Commands
 
@@ -866,8 +874,12 @@ drifts on long loops, which is why FAST-LIO2 stays a first-class option.
 ./scripts/play_bag.sh --folder DIR --follow  # play clips as they land
 
 # use FAST-LIO2 instead of the bundled odometry: this checkout's slam_ws is
-# tried first, then ~/mx_ws, then ~/ws_livox
+# tried first, then ~/mx_ws, ~/ws_livox, then any other workspace under $HOME
+# with a built fast_lio/fastlio_mapping
 SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
+
+# FAST-LIO2 + loop-closure pose graph (default). Disable it to see the raw map:
+LOOP_CLOSURE=0 SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
 
 # force a particular FAST-LIO2 workspace (must contain devel/setup.bash and
 # devel/lib/fast_lio/fastlio_mapping)
@@ -929,7 +941,7 @@ the full cloud — a 167k-point/frame bag still runs at ~10 fps.
 | Variable | Default | Meaning |
 |---|---|---|
 | `SLAM_BACKEND` | `builtin` | `builtin`, `fastlio2` or `external` |
-| `FASTLIO_WS` | auto | explicit workspace for `fastlio2`; default tries this checkout's `slam_ws`, then `~/mx_ws`, then `~/ws_livox` |
+| `FASTLIO_WS` | auto | explicit workspace for `fastlio2`; default tries this checkout's `slam_ws`, then `~/mx_ws`, `~/ws_livox`, then any other workspace under `$HOME` with a built `fast_lio/fastlio_mapping` |
 | `SLAM_NAME` | = backend | label shown in the dashboard |
 | `DESKEW` | `1` | per-point motion compensation |
 | `DEM_RESOLUTION` | `0.5` | DEM cell size (m) |
@@ -1058,6 +1070,10 @@ ICP ran at 1.6 fps on 167k-point frames until automatic decimation was added.
 
 - The bundled odometry has no loop closure, so `GLOBAL MAP` drifts on long
   loops; use FAST-LIO2 for production mapping.
+- The FAST-LIO2 loop-closure back end only corrects the map when a revisited
+  keyframe passes ICP checks. It cannot fix a carry between disjoint areas with
+  no overlap, a lost track, wrong LiDAR/IMU extrinsics/time sync, or a false
+  loop; tune `lc_*` parameters in `mid360_slam_web.launch` if needed.
 - `/gnss_pose` in `OutdoorRoad_cut1.bag` is static (≈1e-7 m between messages),
   so trajectory accuracy in this repo is **not** verified against ground truth.
 - SMRF runs per tile batch with a 3×3 halo, not globally, so tile seams can

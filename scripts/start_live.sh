@@ -37,6 +37,12 @@ set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
 
+# ROS Melodic is Python 2. A Python 3 environment on PYTHONPATH makes
+# roslaunch/rospy fail at import time, so the driver never publishes.
+# shellcheck source=scripts/ros_py2_env.sh
+source "$HERE/scripts/ros_py2_env.sh"
+ros_py2_sanitize
+
 ROS_SETUP="${ROS_SETUP:-/opt/ros/melodic/setup.bash}"
 LIVOX_IP="${LIVOX_IP:-10.77.77.193}"
 LIVOX_HOST_IP="${LIVOX_HOST_IP:-10.77.77.5}"

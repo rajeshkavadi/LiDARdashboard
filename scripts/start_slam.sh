@@ -24,6 +24,8 @@
 #                  auto-detect for the other backends)
 #   IMU_TOPIC      IMU topic (default: auto-detect)
 #   DESKEW         0 to disable per-point motion compensation (default 1)
+#   LOOP_CLOSURE   1 to add the pose-graph loop-closure back end on top of
+#                  FAST-LIO2 (default 1; set 0 to see the raw FAST-LIO2 map)
 set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
@@ -33,6 +35,14 @@ cd "$HERE"
 case "$(uname -m 2>/dev/null)" in
   aarch64|arm64) export OPENBLAS_CORETYPE="${OPENBLAS_CORETYPE:-ARMV8}" ;;
 esac
+
+# A Python 3 environment on PYTHONPATH (venv, ~/.local, conda) makes every ROS
+# Python 2 tool fail at import time, so the SLAM exporter never starts and the
+# dashboard shows the backend as OFFLINE. Keep only Python 2 paths, before ROS
+# setup and all nodes are started.
+# shellcheck source=scripts/ros_py2_env.sh
+source "$HERE/scripts/ros_py2_env.sh"
+ros_py2_sanitize
 
 if [ -f /opt/ros/melodic/setup.bash ]; then
   # ROS's setup.sh forwards "$@" to _setup_util.py, so our own arguments (a bag
@@ -54,6 +64,7 @@ case "$BACKEND" in
 esac
 MAP_PORT="${LIDAR_MAP_PORT:-8766}"
 DESKEW="${DESKEW:-1}"
+LOOP_CLOSURE="${LOOP_CLOSURE:-1}"
 
 if ! command -v rosrun >/dev/null 2>&1; then
   echo "start_slam: ROS (rosrun) not found; source /opt/ros/melodic/setup.bash" >&2
@@ -118,7 +129,8 @@ if [ "$BACKEND" = "fastlio2" ]; then
 
   FASTLIO_ARGS=("map_port:=$MAP_PORT"
                 "backend_name:=${SLAM_NAME:-$BACKEND}"
-                "custom_msg_pkg:=$FASTLIO_MSG_PKG")
+                "custom_msg_pkg:=$FASTLIO_MSG_PKG"
+                "loop_closure:=$([ "$LOOP_CLOSURE" = "1" ] && echo true || echo false)")
   if [ -n "${LIDAR_TOPIC:-}" ]; then
     FASTLIO_ARGS+=("input_topic:=$LIDAR_TOPIC")
   fi

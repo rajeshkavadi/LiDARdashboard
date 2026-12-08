@@ -133,7 +133,14 @@ class MapIngestServer(object):
                 _recv_exact(conn, 3)
 
                 if msg_type == protocol.MAP_RESET:
-                    # Exporters are not expected to send this; ignore.
+                    # The exporter sends this after a loop-closure pose-graph
+                    # update, before replaying the corrected tiles.
+                    self.hub.reset()
+                    if self.on_new_session is not None:
+                        try:
+                            self.on_new_session({"reason": "loop-closure-reset"})
+                        except Exception:  # noqa: BLE001 - never break ingest
+                            pass
                     continue
                 if msg_type == protocol.MAP_POSE:
                     payload = _recv_exact(conn, protocol.MAP_POSE_STRUCT.size)

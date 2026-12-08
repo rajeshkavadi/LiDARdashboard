@@ -12,6 +12,10 @@
 #   3. <repo>/slam_ws               the build inside this checkout
 #   4. $HOME/mx_ws                  the Nano's working FAST-LIO2 build
 #   5. $HOME/ws_livox               backup (Nano's Livox driver workspace)
+#   6. any other catkin workspace under $HOME that already has a built
+#      fast_lio/fastlio_mapping, found with a shallow search (depth 6), so a
+#      build living somewhere else (e.g. ~/pdal_dem/fastlio_ws) is picked up
+#      without setting FASTLIO_WS by hand.
 #
 # A workspace only counts when both the built node
 # (devel/lib/fast_lio/fastlio_mapping) and devel/setup.bash exist, so an empty
@@ -42,6 +46,30 @@ fastlio2_workspace_candidates() {
     seen="$seen$ws "
     printf '%s\n' "$ws"
   done
+
+  while IFS= read -r ws; do
+    [ -n "$ws" ] || continue
+    case "$seen" in
+      *" $ws "*) continue ;;
+    esac
+    seen="$seen$ws "
+    printf '%s\n' "$ws"
+  done < <(fastlio2_discover_workspaces)
+}
+
+# Find catkin workspaces anywhere shallowly under $HOME that already contain a
+# built FAST-LIO2 node.  The known locations above are tried first; this makes
+# the resolver independent of where a workspace actually lives (the build on
+# this PC is ~/pdal_dem/fastlio_ws, the Nano's is ~/mx_ws).
+fastlio2_discover_workspaces() {
+  local home="${HOME:-}"
+  [ -n "$home" ] && [ -d "$home" ] || return 0
+  find "$home" -maxdepth 6 \
+    \( -name .git -o -name .cache -o -name node_modules -o -name snap \) \
+    -prune -o \
+    -path '*/devel/lib/fast_lio/fastlio_mapping' -type f -print 2>/dev/null \
+    | sed 's#/devel/lib/fast_lio/fastlio_mapping$##' \
+    | LC_ALL=C sort
 }
 
 # True when <workspace> has a usable FAST-LIO2 build.

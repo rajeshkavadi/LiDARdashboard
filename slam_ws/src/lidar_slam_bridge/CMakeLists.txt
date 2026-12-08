@@ -9,3 +9,6 @@ catkin_install_python(PROGRAMS
   scripts/slam_web_bridge.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
+
+install(FILES scripts/loop_closure.py
+        DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})

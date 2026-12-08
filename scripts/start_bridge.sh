@@ -3,6 +3,12 @@
 set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Drop Python 3 site-packages (venv, ~/.local, conda) so the Python 2 bridge
+# can import rospy instead of failing on Python 3 syntax.
+# shellcheck source=scripts/ros_py2_env.sh
+source "$HERE/scripts/ros_py2_env.sh"
+ros_py2_sanitize
+
 if [ -f /opt/ros/melodic/setup.bash ]; then
   # ROS's setup.sh forwards "$@" to _setup_util.py, so our own arguments (a bag
   # path, --help, --loop) would be handed to the ROS setup and replace its

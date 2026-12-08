@@ -41,6 +41,11 @@ usage() {
   echo "       LIDAR_STITCH_GAP=0.02 (seam length in seconds), LIDAR_STITCH_CACHE=DIR" >&2
 }
 
+# rosbag is a Python 2 tool; Python 3 site-packages on PYTHONPATH break it.
+# shellcheck source=scripts/ros_py2_env.sh
+source "$HERE/scripts/ros_py2_env.sh"
+ros_py2_sanitize
+
 if [ -f /opt/ros/melodic/setup.bash ]; then
   # ROS's setup.sh forwards "$@" to _setup_util.py, so our own arguments (a bag
   # path, --help, --folder, --loop) would be handed to the ROS setup and replace

@@ -112,6 +112,37 @@ class SlamWebBridge(object):
         self.max_tiles = int(rospy.get_param("~max_tiles", 20000))
         self.min_step = float(rospy.get_param("~trajectory_min_step", 0.01))
 
+        # Optional loop-closure / pose-graph back end (see loop_closure.py).
+        # FAST-LIO2 itself is untouched; this only corrects the exported map.
+        self.loop_closure = None
+        self.current_raw_pose = None
+        self.last_lc_generation = 0
+        if rospy.get_param("~loop_closure", False):
+            try:
+                from loop_closure import (LoopClosure, transform_from_pose,
+                                          pose_from_matrix)
+                self._transform_from_pose = transform_from_pose
+                self._pose_from_matrix = pose_from_matrix
+                self.loop_closure = LoopClosure(
+                    keyframe_distance=float(
+                        rospy.get_param("~lc_keyframe_distance", 0.8)),
+                    keyframe_angle=float(
+                        rospy.get_param("~lc_keyframe_angle", 0.35)),
+                    search_radius=float(
+                        rospy.get_param("~lc_search_radius", 4.0)),
+                    min_gap=int(rospy.get_param("~lc_min_gap", 8)),
+                    voxel=float(rospy.get_param("~lc_voxel", 0.2)),
+                    icp_max_corr=float(
+                        rospy.get_param("~lc_icp_max_corr", 0.9)),
+                    max_keyframes=int(
+                        rospy.get_param("~lc_max_keyframes", 1500)))
+                log_info("loop closure enabled (keyframe %.2f m, search %.1f m)"
+                         % (self.loop_closure.keyframe_distance,
+                            self.loop_closure.search_radius))
+            except Exception as exc:  # noqa: BLE001 - optional feature
+                rospy.logerr("[slam_web_bridge] loop closure disabled: %s" % exc)
+                self.loop_closure = None
+
         self.tiles = {}            # (tx,ty,tz) -> set(voxel_key)
         self.voxel_count = 0
         self.dropped = 0
@@ -276,29 +307,37 @@ class SlamWebBridge(object):
 
     # -- SLAM backend input ----------------------------------------------
     def _on_odom(self, msg):
-        position = msg.pose.pose.position
-        orientation = msg.pose.pose.orientation
         stamp = msg.header.stamp.to_sec()
-        pose = protocol.map_pose(stamp, position.x, position.y, position.z,
-                                 orientation.x, orientation.y,
-                                 orientation.z, orientation.w)
+        if self.loop_closure is not None:
+            raw = self._transform_from_pose(msg.pose.pose.position,
+                                            msg.pose.pose.orientation)
+            self.current_raw_pose = raw
+            corrected = self.loop_closure.update_odometry(raw, stamp)
+            x, y, z, qx, qy, qz, qw = self._pose_from_matrix(corrected)
+        else:
+            position = msg.pose.pose.position
+            orientation = msg.pose.pose.orientation
+            x, y, z = position.x, position.y, position.z
+            qx, qy, qz, qw = (orientation.x, orientation.y,
+                              orientation.z, orientation.w)
+        pose = protocol.map_pose(stamp, x, y, z, qx, qy, qz, qw)
         self._enqueue(pose)
 
         # The first pose always seeds the trajectory, otherwise the very first
         # message would return early and the path would never start.
         distance = float("inf")
         if self.last_traj_xyz is not None:
-            dx = position.x - self.last_traj_xyz[0]
-            dy = position.y - self.last_traj_xyz[1]
-            dz = position.z - self.last_traj_xyz[2]
+            dx = x - self.last_traj_xyz[0]
+            dy = y - self.last_traj_xyz[1]
+            dz = z - self.last_traj_xyz[2]
             distance = math.sqrt(dx * dx + dy * dy + dz * dz)
         if distance < self.min_step:
             return
         with self.lock:
             start = self.traj_count
             self.traj_count += 1
-            self.last_traj_xyz = (position.x, position.y, position.z)
-        xyz = struct.pack("<3d", position.x, position.y, position.z)
+            self.last_traj_xyz = (x, y, z)
+        xyz = struct.pack("<3d", x, y, z)
         self._enqueue(protocol.map_trajectory(start, xyz))
 
     def _on_cloud(self, msg):
@@ -320,12 +359,28 @@ class SlamWebBridge(object):
             return
         cloud = np.frombuffer(msg.data, dtype=dtype, count=count)
 
-        pending = {}  # (tx,ty,tz) -> list of floats
         xs = cloud["x"]
         ys = cloud["y"]
         zs = cloud["z"]
         intensity = (cloud["intensity"] if "intensity" in names
                      else np.zeros(count, dtype=np.float32))
+
+        if self.loop_closure is not None and self.current_raw_pose is not None:
+            world = np.column_stack((xs, ys, zs)).astype(float)
+            local = self.loop_closure.world_to_local(
+                world, self.current_raw_pose)
+            if self.loop_closure.add_frame(
+                    local, msg.header.stamp.to_sec()):
+                self._rebuild_corrected_map()
+                return
+            corrected = self.loop_closure.corrected_current_pose()
+            world = local.dot(corrected[:3, :3].T) + corrected[:3, 3]
+            xs, ys, zs = world[:, 0], world[:, 1], world[:, 2]
+
+        self._tile_cloud(xs, ys, zs, intensity, count)
+
+    def _tile_cloud(self, xs, ys, zs, intensity, count):
+        pending = {}  # (tx,ty,tz) -> list of floats
         voxel = self.voxel_size
         tile_size = self.tile_size
         limit = 1048575  # 21 bits per axis
@@ -380,13 +435,49 @@ class SlamWebBridge(object):
             self._enqueue(protocol.map_tile(
                 key3[0], key3[1], key3[2], packed))
 
+    def _rebuild_corrected_map(self):
+        """Replace the already-sent map with the pose-graph-corrected one."""
+        world = self.loop_closure.build_map()
+        trajectory = self.loop_closure.corrected_trajectory()
+        with self.lock:
+            self.tiles = {}
+            self.voxel_count = 0
+            self.traj_count = 0
+            self.last_traj_xyz = None
+        while True:
+            try:
+                self.queue.get_nowait()
+            except Queue.Empty:
+                break
+        # The web side must drop the old (drifted) tiles before the replay.
+        self._enqueue(protocol.map_reset())
+        if len(world):
+            count = len(world)
+            self._tile_cloud(world[:, 0], world[:, 1], world[:, 2],
+                             np.zeros(count, dtype=np.float32), count)
+        for x, y, z in trajectory:
+            with self.lock:
+                start = self.traj_count
+                self.traj_count += 1
+                self.last_traj_xyz = (x, y, z)
+            self._enqueue(protocol.map_trajectory(
+                start, struct.pack("<3d", x, y, z)))
+        stats = self.loop_closure.stats()
+        log_info("loop closure applied: keyframes=%d loops=%d; map rebuilt"
+                 % (stats["keyframes"], stats["loops"]))
+
     def _log_stats(self, _event):
         with self.lock:
             tiles = len(self.tiles)
             voxels = self.voxel_count
             traj = self.traj_count
-        log_info("voxels=%d tiles=%d trajectory=%d dropped=%d queue=%d" %
-                 (voxels, tiles, traj, self.dropped, self.queue.qsize()))
+        extra = ""
+        if self.loop_closure is not None:
+            stats = self.loop_closure.stats()
+            extra = " keyframes=%d loops=%d" % (
+                stats["keyframes"], stats["loops"])
+        log_info("voxels=%d tiles=%d trajectory=%d dropped=%d queue=%d%s" %
+                 (voxels, tiles, traj, self.dropped, self.queue.qsize(), extra))
 
 
 def main():

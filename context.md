@@ -1831,3 +1831,417 @@ not a playback problem; delete that session folder and re-record.
 
 FAST-LIO2, its configuration, DEM processing and the rest of the pipeline were
 not modified.
+
+---
+
+# 2026-12-08 — FAST-LIO2 loop-closure / pose-graph back end
+
+## Problem
+
+FAST-LIO2 is LiDAR-inertial **odometry**, not a loop-closing SLAM. On a loop
+the estimate drifts, and because the dashboard's global map is simply the
+accumulation of `/cloud_registered` in that drifting world frame, revisiting a
+room produced two offset copies (double walls/corners). The live view stayed
+consistent because it only shows the current scan registered into the local
+map.
+
+## What was added
+
+A dependency-light back end that leaves FAST-LIO2 and its configuration
+untouched:
+
+- `slam_ws/src/lidar_slam_bridge/scripts/loop_closure.py`
+  - builds keyframes from the registered scans (world scan transformed back to
+    the body frame) every `lc_keyframe_distance` (default 0.8 m) or
+    `lc_keyframe_angle`;
+  - finds revisited keyframes within `lc_search_radius` (default 4 m) and
+    verifies them with point-to-point ICP using the vendored scipy cKDTree;
+  - adds verified loop edges to an SE(3) pose graph and optimises it with a
+    hand-written Levenberg-Marquardt Gauss-Newton (no g2o/GTSAM dependency);
+  - exposes corrected keyframe poses, corrected trajectory and a rebuilt map.
+- `slam_ws/src/lidar_slam_bridge/scripts/slam_web_bridge.py`
+  - optional `~loop_closure` mode: corrects outgoing poses, stores keyframes,
+    and on loop closure resets the map and replays the pose-graph-corrected
+    map/trajectory to the web ingest;
+  - stats line now reports `keyframes=... loops=...`.
+- `webapp/map_ingest.py`
+  - honours `MAP_RESET` from the exporter, so a corrected map replaces the
+    drifted tiles instead of being appended to them (also re-runs the
+    `on_new_session` DEM reset hook).
+- `ros_pkg`/launch integration:
+  - `mid360_slam_web.launch` gained `loop_closure` (default `true`),
+    `lc_keyframe_distance` and `lc_search_radius` args;
+  - `scripts/start_slam.sh` gained `LOOP_CLOSURE=1|0` (default `1` for the
+    `fastlio2` backend).
+- `tests/test_loop_closure.py` — synthetic rectangular-room regression test:
+  drifting odometry around a loop must be detected and corrected.
+
+## Behaviour and caveats
+
+- The front end is still FAST-LIO2; its map is corrected only when a loop is
+  actually detected and ICP-verified. A single pass through a new area with no
+  overlap cannot be corrected by any loop-closure back end.
+- Loop closure does **not** prevent drift during the run; it retroactively
+  corrects the global map when a revisit is accepted.
+- False loops are possible in repetitive geometry. Thresholds are conservative
+  (ICP inlier ratio ≥ 0.55, fitness ≤ 0.30, bounded correction), but tune
+  `lc_*` if needed.
+- After a correction the map is rebuilt from keyframes (not every 10 Hz frame),
+  which is slightly sparser than the live incremental map but globally
+  consistent.
+- The pose graph is small (one node per keyframe) and optimised on the ROS
+  callback thread. A loop with hundreds of keyframes can pause cloud handling
+  for a few seconds on the Nano.
+
+## Commands
+
+```bash
+# normal: FAST-LIO2 + loop closure
+SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --bag /path/to/session.bag
+SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --live
+
+# components
+LOOP_CLOSURE=1 SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
+
+# disable, to compare against the raw FAST-LIO2 map
+LOOP_CLOSURE=0 SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh
+```
+
+Tune the launch args directly when testing:
+
+```bash
+roslaunch lidar_slam_bridge mid360_slam_web.launch \
+  loop_closure:=true lc_keyframe_distance:=0.6 lc_search_radius:=5.0
+```
+
+Regression test (Python 2, vendored scipy):
+
+```bash
+python2 tests/test_loop_closure.py -v
+```
+
+## Verification performed
+
+- `python2 -m py_compile` clean for `loop_closure.py` and
+  `slam_web_bridge.py`; `python3 -m py_compile` clean for `map_ingest.py`.
+- `roslaunch --nodes lidar_slam_bridge mid360_slam_web.launch` resolves the
+  three nodes; launch XML valid.
+- Synthetic loop test passes: 41 keyframes, loop detected, mean corrected
+  translation error ~0.08 m and rotation error ~0.009 rad (vs ~0.5 m and
+  ~0.08 rad of injected odometry drift).
+- Not verified on hardware here: no sensor/ROS runtime with a real bag. The
+  regression test exercises the ICP + pose graph; map replay is exercised only
+  by code inspection.
+
+## Detailed architecture
+
+```
+FAST-LIO2 front end (unchanged)
+  /livox/lidar_custom  ->  laserMapping
+                              |  /Odometry          (drifting world pose)
+                              |  /cloud_registered   (current scan in world)
+                              v
+slam_web_bridge.py  (same ROS node as before)
+  - optional LoopClosure object
+  - world cloud -> body cloud using the current /Odometry pose
+  - keyframe store / loop detection / pose graph
+  - corrected pose + corrected cloud -> existing tiling code
+                              |
+                              |  LVM1 tile/pose/trajectory messages
+                              v
+webapp/map_ingest.py (tcp 127.0.0.1:8766)
+  - MAP_TILE_ADD / MAP_POSE / MAP_TRAJECTORY as before
+  - MAP_RESET now clears the hub and fires the DEM reset hook
+                              |
+                              v
+webapp/map_hub.py -> /ws/map -> Three.js GLOBAL MAP
+```
+
+The important property is that **FAST-LIO2, its config, the Livox driver, the
+bridge, the DEM worker and the browser protocol are unchanged**. The only new
+work is inside the exporter plus a reset message that the ingest already had
+defined.
+
+## Keyframe and loop-detection details
+
+- A keyframe is created when the corrected pose has moved more than
+  `lc_keyframe_distance` (default 0.8 m) **or** rotated more than
+  `lc_keyframe_angle` (default 0.35 rad) from the previous keyframe.
+- The keyframe cloud is the registered scan already in world coordinates,
+  transformed back into that keyframe's body frame:
+  `p_body = R^T (p_world - t)`, then voxel-downsampled.
+- Candidate loops are earlier keyframes at least `lc_min_gap` keyframes back
+  (default 8) and within `lc_search_radius` (default 4.0 m).
+- Up to three nearest candidates are tried. Each candidate is verified with
+  point-to-point ICP, initialised from the current odometry relative pose.
+- A loop is accepted only when:
+  - ICP inlier ratio at that distance is at least 0.55;
+  - mean inlier fitness is at most 0.30 m;
+  - the ICP correction is at most 1.2 m / 0.45 rad away from odometry
+    (guards against a false match in repetitive geometry).
+- Accepted pairs are recorded so the same keyframe pair is not optimised
+  repeatedly.
+
+## Pose-graph details
+
+- Each keyframe is a node `T_i` (world <- body, 4x4).
+- Odometry edges use the raw FAST-LIO2 relative pose
+  `Z_ij = T_i_raw^-1 T_j_raw`.
+- Loop edges use the ICP result `Z_ij` (current cloud -> old cloud frame).
+- Residual for an edge:
+  `e_ij = Log( Z_ij^-1 T_i^-1 T_j )`, six numbers `[translation, rotation]`.
+- Translation and rotation residuals are scaled by `1/sigma_t` and
+  `1/sigma_r` (`sigma_t = 0.10 m`, `sigma_r = 0.03 rad`); loop edges get
+  weight 0.7 versus 1.0 for odometry.
+- Node 0 is pinned to its original pose as a gauge prior, so the optimiser
+  cannot slide the whole map.
+- Jacobians are computed numerically per edge (12 small perturbations per
+  edge), not by scipy's global finite differences. Normal equations are solved
+  densely for up to 1200 parameters and sparsely above that, with
+  Levenberg-Marquardt damping and a backtracking line search.
+- Three optimisation rounds are the default; a loop normally takes about
+  1-3 s on a laptop-class CPU. On the Nano it can be slower and briefly pauses
+  cloud callbacks.
+- After optimisation the exporter rebuilds the map from all keyframe clouds
+  using the corrected poses, resets the ingest, and replays the corrected
+  tiles and trajectory.
+
+## Parameters
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `loop_closure` | `true` | enable the back end in the exporter |
+| `lc_keyframe_distance` | `0.8` m | distance between keyframes |
+| `lc_keyframe_angle` | `0.35` rad | rotation between keyframes |
+| `lc_search_radius` | `4.0` m | loop-candidate search radius |
+| `lc_min_gap` | `8` | keyframes to skip before a loop is considered |
+| `lc_voxel` | `0.2` m | keyframe voxel size |
+| `lc_icp_max_corr` | `0.9` m | ICP correspondence gate |
+| `lc_max_keyframes` | `1500` | bounded keyframe memory |
+| `LOOP_CLOSURE` env | `1` | `start_slam.sh`: on/off switch |
+
+Only `loop_closure`, `lc_keyframe_distance`, `lc_keyframe_angle` and
+`lc_search_radius` are exposed as launch arguments today. The others can be set
+with `rosparam` or by editing the node parameters.
+
+## Exact files changed
+
+- `slam_ws/src/lidar_slam_bridge/scripts/loop_closure.py` — new back end.
+- `slam_ws/src/lidar_slam_bridge/scripts/slam_web_bridge.py` — optional
+  integration, corrected pose/cloud path, map reset/replay, stats.
+- `slam_ws/src/lidar_slam_bridge/launch/mid360_slam_web.launch` — new args and
+  parameters.
+- `slam_ws/src/lidar_slam_bridge/CMakeLists.txt` — installs
+  `loop_closure.py` alongside the other scripts.
+- `scripts/start_slam.sh` — `LOOP_CLOSURE=1|0`, passed to the launch.
+- `webapp/map_ingest.py` — handle `MAP_RESET` from the exporter.
+- `tests/test_loop_closure.py` — new synthetic regression test.
+- `README.md` — backend note, commands, known limitations.
+- `context.md` — this record.
+
+FAST-LIO2 source/configuration, `recording_scripts/record_sensors.sh`, the DEM
+worker and the bridge were not modified for this feature.
+
+## How to verify on the recorded bag
+
+The bag should contain `/livox/lidar` and `/livox/imu`. Play it with FAST-LIO2
+and loop closure (on by default):
+
+```bash
+SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --bag \
+  /home/rajesh/sensor_recording/2026-12-08/recording_172825/lidar_data/livox_20261208_172825.bag
+```
+
+In the SLAM log look for:
+
+```
+[slam_web_bridge] loop closure enabled (keyframe 0.80 m, search 4.0 m)
+[slam_web_bridge] voxels=... tiles=... trajectory=... dropped=... queue=...
+                  keyframes=... loops=...
+[slam_web_bridge] loop closure applied: keyframes=... loops=...; map rebuilt
+```
+
+A loop is only expected if the bag actually revisits a previously mapped area
+with overlapping geometry. A single pass through a corridor has nothing to
+close.
+
+Disable it for an A/B comparison:
+
+```bash
+LOOP_CLOSURE=0 SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --bag <bag>
+```
+
+Unit test:
+
+```bash
+python2 tests/test_loop_closure.py -v
+```
+
+Expected: one test, loop detected, mean translation error below 0.6 m and mean
+rotation error below 0.10 rad.
+
+## Failure modes and tuning
+
+- **No loop found**: the bag never returns near an old keyframe, or the
+  search radius is too small for the drift. Increase `lc_search_radius` or
+  lower `lc_keyframe_distance`.
+- **False loop / warped map**: repetitive or symmetric geometry. Lower
+  `lc_search_radius`, raise the ICP inlier ratio threshold (edit
+  `loop_closure.py`) or disable with `LOOP_CLOSURE=0`.
+- **Slow playback after a loop**: the optimiser runs on the callback thread.
+  Reduce `lc_max_keyframes`, reduce `rounds` in `PoseGraph.optimize`, or
+  disable loop closure on the Nano.
+- **Map becomes sparse after correction**: the rebuilt map uses keyframes, not
+  every 10 Hz scan. Lower `lc_keyframe_distance` for denser keyframes.
+- **No correction on disjoint areas**: expected; loop closure needs overlap.
+  Carry the sensor continuously through a connecting path, or map the areas as
+  separate sessions.
+
+## Current status
+
+- Code complete and unit-tested synthetically.
+- Not yet exercised against a physical sensor or the user's `recording_172825`
+  bag in this environment (no FAST-LIO2 binary in this checkout).
+- Changes are uncommitted in the working tree (`git status` shows the files
+  listed above plus the new `loop_closure.py` and test).
+
+---
+
+# 2026-12-08 (later) — `SLAM_BACKEND=fastlio2` showed the backend offline
+
+## Symptom
+
+```
+SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --bag \
+  /home/rajesh/sensor_recording/2026-12-08/recording_172825/lidar_data/livox_20261208_172825.bag
+```
+
+The dashboard started, the live cloud was fine, but the SLAM backend read
+**offline** (`slam.status: offline`, `slam.connected: false`, no map/pose).
+
+## Cause
+
+Not the new loop-closure code and not FAST-LIO2 itself. `scripts/start_slam.sh`
+exited 2 before launching anything, because `scripts/fastlio2_ws.sh` could not
+find a FAST-LIO2 build. Its fixed candidate list was
+`<repo>/slam_ws`, `~/mx_ws`, `~/ws_livox`; the real build on this PC is
+`~/pdal_dem/fastlio_ws/devel/lib/fast_lio/fastlio_mapping` (x86-64, built
+against `livox_ros_driver`). `start_all.sh` did not notice that the SLAM child
+had exited, so the only visible result was the dashboard saying "offline".
+
+## Fix
+
+- `scripts/fastlio2_ws.sh` — new `fastlio2_discover_workspaces` helper. After
+  the known locations, a shallow `find` (`-maxdepth 6`, pruning `.git`/`.cache`/
+  `node_modules`/`snap`) collects every `*/devel/lib/fast_lio/fastlio_mapping`
+  under `$HOME` and appends those workspace roots to the candidate list, sorted
+  for determinism. `fastlio2_has_build` still requires both the executable and
+  `devel/setup.bash`, so an empty or source-only tree is ignored, and
+  `FASTLIO_WS` / `LIVOX_WS` still take precedence.
+- `scripts/start_all.sh` — after starting SLAM it waits 2 s and, if the child
+  already exited, prints
+  `[start_all] ERROR: the SLAM process exited during startup, so the dashboard
+  will show the SLAM backend as offline.` instead of leaving the reason buried
+  in the startup output.
+- `README.md` — workspace order updated in the backend table, the
+  `SLAM_BACKEND=fastlio2` example and the environment table.
+
+## Verified on this machine
+
+Resolver now returns the real workspace in ~0.06 s:
+
+```
+$ source scripts/fastlio2_ws.sh && fastlio2_workspace_candidates "$PWD"
+/home/rajesh/rviz_web_app/slam_ws
+/home/rajesh/mx_ws
+/home/rajesh/ws_livox
+/home/rajesh/pdal_dem/fastlio_ws
+$ fastlio2_find_workspace "$PWD"
+/home/rajesh/pdal_dem/fastlio_ws
+```
+
+Full user-path run with no `FASTLIO_WS` override and no tunnel/DEM:
+
+```
+SLAM_BACKEND=fastlio2 NO_TUNNEL=1 NO_DEM=1 ./scripts/start_all.sh --bag \
+  /home/rajesh/sensor_recording/2026-12-08/recording_172825/lidar_data/livox_20261208_172825.bag
+```
+
+- log: `[slam] backend: FAST-LIO2 (workspace: /home/rajesh/pdal_dem/fastlio_ws)`
+  and `FAST-LIO2 message package: livox_ros_driver`;
+- `/api/status`: `slam.status: mapping`, `slam.connected: true`,
+  `slam.meta.backend: fastlio2`, pose age ~0.01 s, map points climbing
+  (17k+ points, 9 tiles, 37 trajectory points after ~25 s);
+- exporter log: `loop closure enabled (keyframe 0.80 m, search 4.0 m)` and
+  `loop closure applied: keyframes=25 loops=45; map rebuilt`, i.e. the
+  2026-12-08 loop-closure back end works with this build;
+- no `Traceback`/`ERROR` in the run log.
+
+Checks: `bash -n` clean on `fastlio2_ws.sh`, `start_slam.sh`, `start_all.sh`.
+
+## Notes
+
+- The new `[start_all] ERROR` SLAM branch was not reproducible end to end in a
+  sandbox (a fake build made `roslaunch` keep running after one node died, so
+  the parent was still alive after 2 s); the branch itself is a plain
+  `kill -0` check and was only reviewed, not triggered.
+- Discovery is shallow and read-only; it never builds anything. If several
+  workspaces under `$HOME` contain a build, set `FASTLIO_WS` to choose one
+  explicitly.
+- `slam_ws/devel/setup.bash` was briefly removed while testing the failure path
+  and was restored with `git checkout --`; `git status` is back to only the
+  intended changes.
+
+---
+
+# 2026-12-08 (again) — FAST-LIO2 still offline: Python 3 packages on PYTHONPATH
+
+## Symptom
+
+`SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --bag <bag>` showed the dashboard
+and live cloud, but the FAST-LIO2 card stayed **Offline**
+(`slam.connected: false`). The resolver itself was fine: it selected
+`/home/rajesh/pdal_dem/fastlio_ws` with `livox_ros_driver`.
+
+## Cause
+
+The shell had a Python 3 environment on `PYTHONPATH` (here
+`/home/rajesh/.local/lib/python3.6/site-packages`, the same class of problem as
+a `~/venvs/mx` activation). ROS Melodic tools are Python 2, so roscore / rosnode
+/ roslaunch / rospy imported Python 3 packages and died at parse time:
+
+```
+File ".../.local/lib/python3.6/site-packages/rospkg/rospack.py", line 76
+  raise InvalidManifest(...) from e
+SyntaxError: invalid syntax
+```
+
+`/tmp/lidar_roscore.log` contained exactly that traceback. The exporter never
+came up, so the dashboard (python3, unaffected) correctly reported the backend
+as offline. A clean-shell run of the same command worked, which is why the
+earlier workspace-discovery fix did not cover it.
+
+## Fix
+
+- `scripts/ros_py2_env.sh` (new, sourceable): `ros_py2_clean_pythonpath` prints
+  `PYTHONPATH` with entries containing `python3` removed;
+  `ros_py2_sanitize` exports it.
+- Called before ROS is sourced in `start_all.sh`, `start_slam.sh`,
+  `start_bridge.sh`, `play_bag.sh` and `start_live.sh`, so roscore, rosbag,
+  rospy nodes and roslaunch all see a Python 2-only path. Python 3 still finds
+  its own user site / venv normally, so the Flask backend is unaffected.
+
+## Verified
+
+- Before the call: `env PYTHONPATH=<py3 site> ... rosnode list` fails with the
+  `yaml`/`rospkg` SyntaxError; `roscore` fails the same way (matches the log).
+- After sourcing the helper: the same poisoned shell lists ROS nodes normally.
+- Full stack with the poisoned `PYTHONPATH` set explicitly:
+  `env PYTHONPATH=/home/rajesh/.local/lib/python3.6/site-packages NO_TUNNEL=1
+  NO_DEM=1 NO_BRIDGE=1 SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --bag
+  /home/rajesh/sensor_recording/2026-12-08/recording_172825/lidar_data/livox_20261208_172825.bag`
+  → `/api/status`: `slam.connected: true`, `status: mapping`, `backend:
+  fastlio2`, map points/tiles/trajectory rising.
+- `bash -n` clean on the helper and the five scripts.
+- Test processes stopped; ports 5000/8765/8766 free. Untracked `.pyc` files
+  created by the verification imports were removed.

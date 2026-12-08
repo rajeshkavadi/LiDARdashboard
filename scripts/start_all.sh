@@ -39,6 +39,14 @@ set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
 
+# ROS Melodic is Python 2. If a Python 3 environment (venv, ~/.local, conda)
+# has put its site-packages on PYTHONPATH, roscore/rosnode/roslaunch/rospy fail
+# with a SyntaxError and the dashboard shows FAST-LIO2 as OFFLINE. Strip those
+# entries before sourcing ROS; Python 3 still finds its own user site normally.
+# shellcheck source=scripts/ros_py2_env.sh
+source "$HERE/scripts/ros_py2_env.sh"
+ros_py2_sanitize
+
 # Jetson Nano: OpenBLAS otherwise guesses the wrong ARM core and the Python 3
 # webapp dies with SIGILL. Only set it on ARMv8 so x86 hosts are untouched.
 case "$(uname -m 2>/dev/null)" in
@@ -338,7 +346,17 @@ fi
 if [ "${NO_SLAM:-0}" != "1" ]; then
   echo "== SLAM =="
   "$HERE/scripts/start_slam.sh" &
-  PIDS+=("$!")
+  SLAM_PID="$!"
+  PIDS+=("$SLAM_PID")
+  # start_slam exits immediately (no FAST-LIO2 build, missing scipy, ...).
+  # Without this check the dashboard just says "offline" forever and the
+  # reason scrolls away with the startup output.
+  sleep 2
+  if ! kill -0 "$SLAM_PID" 2>/dev/null; then
+    echo "[start_all] ERROR: the SLAM process exited during startup, so the" >&2
+    echo "[start_all]        dashboard will show the SLAM backend as offline." >&2
+    echo "[start_all]        see the start_slam messages above." >&2
+  fi
 fi
 
 if [ "${NO_BRIDGE:-0}" != "1" ]; then

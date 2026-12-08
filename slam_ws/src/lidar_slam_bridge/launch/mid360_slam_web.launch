@@ -13,6 +13,10 @@
   <arg name="input_topic" default="/livox/lidar" />
   <arg name="custom_topic" default="/livox/lidar_custom" />
   <arg name="custom_msg_pkg" default="livox_ros_driver" />
+  <arg name="loop_closure" default="true" />
+  <arg name="lc_keyframe_distance" default="0.8" />
+  <arg name="lc_keyframe_angle" default="0.35" />
+  <arg name="lc_search_radius" default="4.0" />
 
   <!-- PointCloud2 -> Livox CustomMsg, preserving real point timestamps. -->
   <node pkg="lidar_slam_bridge" type="livox_pc2_to_custom.py"
@@ -46,5 +50,10 @@
     <param name="tile_size" value="$(arg tile_size)" />
     <param name="voxel_size" value="$(arg voxel_size)" />
     <param name="max_voxels" value="$(arg max_voxels)" />
+    <param name="loop_closure" value="$(arg loop_closure)" />
+    <param name="lc_keyframe_distance"
+           value="$(arg lc_keyframe_distance)" />
+    <param name="lc_keyframe_angle" value="$(arg lc_keyframe_angle)" />
+    <param name="lc_search_radius" value="$(arg lc_search_radius)" />
   </node>
 </launch>

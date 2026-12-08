@@ -1548,3 +1548,140 @@ Expected successful live startup includes:
 - The LiDAR address is `10.77.77.193`; host address `10.77.77.5/24`; interface
   `enp0s31f6`.
 
+---
+
+# 2026-12-08 — four offline diagnostics on the corrected map
+
+Analysis only. No repository code, FAST-LIO2 config, DEM parameter or dataset
+was modified or committed. The answer file is `claude_answers.md` §11; plots and
+JSON are in `~/lidar_dem_diagnostics/`.
+
+## Inputs and how the trajectory was recovered
+
+- `/tmp/bag_map_fixed.pcd`: 138,305-point FAST-LIO2 global map (2,213,074 B)
+  from the corrected live bag run. The file was present when the map-level pass
+  ran; `/tmp` was later cleared. Map statistics are from the cached artefacts
+  produced from that exact file, and the ground set/trajectory were re-read and
+  re-analysed for this report.
+- `~/lidar_dem_bag_fixed_offline/ground_points.pcd`: 20,391 classified ground
+  points.
+- `~/pdal_dem/fastlio_ws/src/FAST_LIO/Log/mat_pre.txt`: 214 FAST-LIO2 state
+  rows from the same bag run. Columns (confirmed in `laserMapping.cpp:939`):
+  time, Euler(3), position(3), extrinsic Euler(3), `T_L_I`(3), velocity(3),
+  gyro bias(3), accel bias(3), gravity(3). First row is at the origin, last
+  row ends at `(23.547, -5.984, 6.486)`, matching the live end pose. This is
+  how the real trajectory was obtained without re-running FAST-LIO2.
+- IMU: 9,055 samples at 200 Hz over 45.27 s from `/mid360/livox/imu` in
+  `OutdoorRoad_cut1.bag`.
+
+## Results
+
+### Corridor (±30 m)
+
+Trajectory: 214 poses, 48.45 m XY, 50.70 m 3D, XY extent 24.9 x 14.3 m, z
+-0.630..+6.486 m (climb 0.135 m/m, 7.7 deg).
+
+| set | n | min | median | max | std |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| map all | 138,305 | -34.858 | 0.885 | 82.343 | 5.498 |
+| map corridor | 133,484 | -34.858 | 0.776 | 37.007 | 4.465 |
+| map outside | 4,821 | -25.690 | 17.902 | 82.343 | 12.567 |
+| ground all | 20,391 | -14.633 | -0.126 | 42.190 | 4.882 |
+| ground corridor | 19,795 | -12.843 | -0.232 | 16.957 | 4.462 |
+| ground outside | 596 | -14.633 | 2.681 | 42.190 | 11.257 |
+
+Corridor holds 96.5 % of map points and 97.1 % of ground points. Outside spread
+is 2.5x larger but only 3.5 % of data. 30 m restriction removes the +82 m map
+and +42 m ground outliers but leaves a 29.8 m ground range and a 72 m map range.
+
+Tiles (20 m, ground median): all ground 32 tiles, 43 pairs, median 3.17 m,
+p90 9.34 m, max 26.80 m, 83.7 % >1 m; corridor 17 tiles, 25 pairs, median
+2.56 m, p90 6.65 m, max 9.87 m. **Caveat found in this pass:** the tile-median
+metric is inflated by real slope. Local 1 m strips either side of a tile
+boundary give median 0.37 m, p90 0.97 m, p99 3.49 m, max 3.83 m (47 strips,
+11 % >1 m). So hard seams exist but are not the main cause of the spread.
+
+Sparse tiles: 15/32 all-ground tiles <20 points, 2 <5; corridor 4/17 <20.
+Almost all very sparse tiles are 25-80 m from the path. Worst: (0,4) 1 pt
+z=-12.54 at 74.6 m; (2,-1) 3 pts z=8.27; (2,-2) 5 pts z=10.38; (1,-3) 6 pts;
+(2,0) 8 pts; (4,-1) 11 pts z=31.18 at 61.5 m; (5,-1) 11 pts z=36.54 at
+77.8 m; (4,-2) 34 pts z=30.49, max 42.19 at 59 m. Median near-path tile has
+532 ground points, so sparsity is non-uniform, not global.
+
+### Gravity / frame
+
+- The Livox driver publishes acceleration in **g** (`lidar_imu_data_queue.h`
+  says `Unit:g`; `lddc.cpp` copies it into `sensor_msgs/Imu.linear_acceleration`
+  unchanged). Whole-bag mean `(0.032, 0.001, 1.011)` has norm 1.012 (1 g), but
+  this moving average is not gravity and was not used as such.
+- FAST-LIO2 `MAX_INI_COUNT = 10`, so gravity is initialized from only the first
+  ~10-20 IMU samples. That window is highly dynamic: first 10 samples mean
+  `(-0.368, +0.498, +1.437)` g, norm 1.565, tilt 23.3 deg, mean gyro
+  1.47 rad/s, |a| up to 5.7 g; first 20 samples mean `(-0.112, -0.133, +1.254)`
+  g, norm 1.266, tilt 7.9 deg, mean gyro 1.48 rad/s, |a| 1.39-6.25 g.
+- FAST-LIO2 normalizes accel with `9.81 / mean_acc.norm()`. With the dynamic
+  startup norm 1.27-1.56 this is 6.3-7.8 m/s² per g instead of 9.81
+  (21-36 % low). Gravity magnitude is still 9.81, so propagation is
+  inconsistent from scan 1.
+- `mat_pre` gravity: first `(0.488,-0.630,-9.777)` (4.66 deg from -z), mean
+  `(2.077,-1.023,-9.482)` (13.72 deg), last `(3.059,-1.447,-9.207)`
+  (20.18 deg); drift 2.76 m/s² / 16.2 deg.
+- FAST-LIO2 initializes `rot=I` (the gravity-alignment rotation is commented
+  out), so the map frame is the initial IMU/body frame, not gravity-aligned by
+  construction.
+- Extrinsic `T=[-0.011,-0.02329,0.04412]` m, `R=I` (`mid360_web.yaml`),
+  consistent with the Mid-360 manual; 1-4 cm translation cannot cause a 21 deg
+  tilt.
+- Robust plane fits: all ground / corridor / within 10 m / within 5 m /
+  15 m+dz<2 m / 1 m cell minima all give **20.8-21.8 deg from map z** and
+  **7.3-8.2 deg from perpendicular to the filter's mean gravity**, residual
+  std 0.04-0.32 m. Local 5 m fits give 15.0-23.2 deg from map z, 2.7-9.9 deg
+  from gravity.
+- Interpretation: map z is not gravity-aligned. Rotating map z to the fitted
+  ground normal needs ~21 deg; to the filter's mean gravity ~13.7 deg; residual
+  ground-vs-gravity ~7-8 deg. Do not apply a hand-tuned rotation; fix/validate
+  the IMU startup and units first.
+
+### Density (occupied 1 m x 1 m cells, not bbox average)
+
+| set | cells | min | p25 | median | mean | p75 | max | <5 | <10 | <20 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| map all | 4,501 | 1 | 3 | 10 | 30.73 | 26 | 984 | 1,543 | 2,226 | 3,038 |
+| map corridor | 3,509 | 1 | 5 | 14 | 38.04 | 34 | 984 | 835 | 1,358 | 2,092 |
+| ground corridor | 1,889 | 1 | 2 | 6 | 10.48 | 13 | 188 | 814 | 1,183 | 1,647 |
+| ground all | 2,136 | 1 | 2 | 5 | 9.55 | 12 | 188 | 1,029 | 1,422 | 1,893 |
+
+Corridor ground: 43 % <5, 63 % <10, 87 % <20 points per occupied cell. The
+dense core has 50-984 points/cell and the median near-path 20 m tile has 532
+points, so it is non-uniform under-sampling rather than empty data. The old
+0.004 points/m² bbox average was misleading.
+
+### Z vs trajectory distance
+
+Ground z vs distance: r=0.803, slope +0.223 m/m, +10.79 m over 48.45 m; the
+trajectory itself only climbs 6.49 m. Ground relative to trajectory at nearest
+pose: median -2.10 m, p01/p99 -8.29/+4.44 m, min/max -12.80/+10.47 m, std
+2.94 m; 51.9 % >2 m below, 11.8 % >2 m above, 17.7 % |dz|>5 m. Largest 2 m bin
+jumps: **+8.08 m at s=34**, -4.40 m at s=32, +2.76 m at s=18 and s=30, -2.52 m
+at s=28. The s~32-34 region has multiple ground layers at the same distance.
+
+Extremes: map high +82.343 at (38.27,48.42), 42.7 m off path; ground high
++42.190 at (97.76,-28.58), 77.6 m off path; map low -34.858 at (8.87,-11.00),
+only 10.2 m off path; ground low -14.633 at (-30.10,-5.23), 30.5 m off path.
+The 117.2 m extent is `(-34.858..+82.343)`; map p01-p99 is only 27.8 m, and the
++82 m point is outside 30 m. So 117 m is outlier-driven, not terrain relief, but
+the outliers are a genuine mapping problem. Root cause is primarily the SLAM
+map (ghost clusters, near-path -34.9 m outlier, tilted/distorted surface,
+gravity/IMU startup), amplified by DEM classification (far clusters labelled
+ground, multiple layers, unstable SMRF minimum on sparse cells) and by
+non-uniform density.
+
+## Artefacts
+
+`~/lidar_dem_diagnostics/`: `diagnostics.json`, `p1_corridor.png`,
+`p1_tiles.png`, `p2_imu_init.png`, `p2_plane.png`, `p5_plane_robust.png`,
+`p3_density_hist.png`, `p3_density_map.png`, `p4_z_vs_distance.png`,
+`p6_height_profile.png`. Temporary read-only analysis scripts are in `/tmp`
+(`imu_diag.py`, `diag_extra.py`, `tiles_all.py`, `tiles_corridor.py`,
+`density_seams.py`, `local_planes.py`). No repo code or data was changed.
+

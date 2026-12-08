@@ -1685,3 +1685,149 @@ non-uniform density.
 (`imu_diag.py`, `diag_extra.py`, `tiles_all.py`, `tiles_corridor.py`,
 `density_seams.py`, `local_planes.py`). No repo code or data was changed.
 
+
+---
+
+# 2026-12-08 — single-bag recording, `--lidar` mode, and live-mode LiDAR IP
+
+## New LiDAR IP (verified, not assumed)
+
+The live pipeline moved the Livox MID-360S to `10.77.77.193`, with the host
+laptop at `10.77.77.5/24` on the dedicated Ethernet port `enp0s31f6`. This is
+the same pair used by `scripts/start_live.sh`,
+`ros_pkg/lidar_web_bridge/config/livox_MID360s_live.json`,
+`~/ws_livox/src/livox_ros_driver2/config/MID360s_config.json`, and
+`new_ip.md`. The old `192.168.1.193` / `192.168.1.50/24` pair is gone from the
+recording defaults.
+
+`recording_scripts/record_sensors.sh` therefore defaults to:
+
+| item          | value                                  |
+|---------------|----------------------------------------|
+| LiDAR IP      | `10.77.77.193`                         |
+| host IP/CIDR  | `10.77.77.5/24`                        |
+| interface     | `enp0s31f6`                            |
+| topics        | `/livox/lidar` + `/livox/imu`          |
+| driver launch | `lidar_web_bridge/livox_mid360s_live.launch` |
+
+The script writes a runtime config (replacing `__LIDAR_IP__` / `__HOST_IP__`)
+from `ros_pkg/lidar_web_bridge/config/livox_MID360s_live.json`, exactly like
+`start_live.sh`, so the driver always sees the live-mode addresses.
+
+## `--lidar` semantics
+
+`sudo bash recording_scripts/record_sensors.sh --lidar` records the Livox only:
+
+- starts the MID-360S driver and records **both** `/livox/lidar` and
+  `/livox/imu` (FAST-LIO2 needs LiDAR **and** IMU);
+- does not look for `/dev/ttyACM0`, does not start gpsd, does not wait for
+  NMEA, and does not record any GPS topic;
+- cannot fail because the u-blox receiver is unplugged.
+
+`--lidar` and `--no-gps` are compatible (both mean LiDAR/IMU only);
+`--lidar --no-lidar` is rejected as contradictory. GPS-enabled recording is
+unchanged: run without `--lidar`/`--no-gps` (u-blox must be present).
+
+## One continuous bag
+
+The old behaviour (`rosbag record --split --duration=10`) is removed. A single
+`rosbag record -O <session>/lidar_data/livox_<stamp>.bag /livox/lidar /livox/imu`
+runs for the whole session, so:
+
+- one `.bag` file per recording session, no 10-second segments;
+- original ROS message timestamps are preserved;
+- there is no seam/dead time at a split boundary;
+- Ctrl+C sends SIGINT to rosbag, which finalises `<name>.bag.active` to
+  `<name>.bag` before the script exits.
+
+GPS (when enabled) is likewise one continuous `gps_data/gps_<stamp>.txt` per
+session, not one file per segment.
+
+## Duration and output directory
+
+- `--duration SEC` (`-d`) is now the **total** session length. `0` or omitting
+  it means "record until Ctrl+C".
+- Each run gets its own folder, so a folder only ever holds the current
+  recording:
+
+```
+~/sensor_recording/<YYYY-MM-DD>/recording_<HHMMSS>/
+  lidar_data/livox_<YYYYMMDD_HHMMSS>.bag
+  gps_data/gps_<YYYYMMDD_HHMMSS>.txt      # GPS mode only
+  MID360s_config.json                     # driver runtime config
+  recording_<HHMMSS>.csv                  # session manifest
+  recording_<HHMMSS>.log
+```
+
+- `--output-dir DIR` uses `DIR` as the session folder directly. It refuses a
+  non-empty existing folder unless `--force` is given.
+- `--dry-run` prints the resolved IPs, topics, duration, output folder and the
+  exact `rosbag record` command without touching hardware.
+
+## Commands
+
+```bash
+# Livox only (LiDAR + IMU), until Ctrl+C
+sudo bash recording_scripts/record_sensors.sh --lidar
+
+# Livox only, exactly 10 minutes
+sudo bash recording_scripts/record_sensors.sh --lidar --duration 600
+
+# Livox only into a chosen folder
+sudo bash recording_scripts/record_sensors.sh --lidar --output-dir ~/runs/test1
+
+# LiDAR + GPS (existing behaviour)
+sudo bash recording_scripts/record_sensors.sh --duration 600
+
+# GPS only
+sudo bash recording_scripts/record_sensors.sh --no-lidar
+
+# show the resolved configuration only
+sudo bash recording_scripts/record_sensors.sh --lidar --duration 600 --dry-run
+```
+
+Replay the recorded session (one continuous run):
+
+```bash
+# point at the session folder (or its lidar_data/ subfolder)
+SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --file \
+  ~/sensor_recording/2026-12-08/recording_174501
+
+# or a specific bag file
+./scripts/start_all.sh ~/sensor_recording/2026-12-08/recording_174501/lidar_data/livox_20261208_174501.bag
+```
+
+Note: because each run is its own `recording_<HHMMSS>/` folder, a bare
+`./scripts/start_all.sh --file` cannot guess the session; pass the session
+folder explicitly as above.
+
+## Verification in this change
+
+- `bash -n recording_scripts/record_sensors.sh` clean.
+- `--lidar --dry-run` resolves LiDAR `10.77.77.193`, host `10.77.77.5/24`,
+  topics `/livox/lidar /livox/imu`, no GPS, and shows
+  `rosbag record -O .../livox_<stamp>.bag /livox/lidar /livox/imu` with no
+  `--split`.
+- `--lidar --duration 600 --output-dir /tmp/opencode/rec_test --dry-run`
+  resolves a 600 s session and one target bag file.
+- `--lidar --no-lidar` and a non-numeric `--duration` are rejected.
+
+### Follow-up: empty-bag test run (`recording_171854`)
+
+A 54 s test recorded a 4 KB bag with zero messages. The log showed ping to
+`10.77.77.193` succeeding, then the driver logging
+`Detection lidars failed, Send to lidar failed.` the whole time: NetworkManager
+had flushed `10.77.77.5/24` after the ping (same failure as the 2026-12-07 live
+incident). The recorder now mirrors `start_live.sh`:
+
+- `nmcli device set <iface> managed no` before configuring the port;
+- `ip addr replace` (no `flush`/`add`), then re-checks the address after 1 s;
+- pings with `-I <iface>` and runs the SDK discovery-broadcast self-test;
+- waits for one real message on **each** topic (`rostopic echo -n 1`) and
+  aborts instead of starting a bag if the sensor is not publishing.
+
+If a run ends like `recording_171854` again, it is a sensor/network failure,
+not a playback problem; delete that session folder and re-record.
+
+FAST-LIO2, its configuration, DEM processing and the rest of the pipeline were
+not modified.

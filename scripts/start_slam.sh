@@ -25,7 +25,8 @@
 #   IMU_TOPIC      IMU topic (default: auto-detect)
 #   DESKEW         0 to disable per-point motion compensation (default 1)
 #   LOOP_CLOSURE   1 to add the pose-graph loop-closure back end on top of
-#                  FAST-LIO2 (default 1; set 0 to see the raw FAST-LIO2 map)
+#                  FAST-LIO2 (default 0: the correction rebuilds the whole
+#                  map and resets the DSM, so it is opt-in)
 set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
@@ -64,7 +65,7 @@ case "$BACKEND" in
 esac
 MAP_PORT="${LIDAR_MAP_PORT:-8766}"
 DESKEW="${DESKEW:-1}"
-LOOP_CLOSURE="${LOOP_CLOSURE:-1}"
+LOOP_CLOSURE="${LOOP_CLOSURE:-0}"
 
 if ! command -v rosrun >/dev/null 2>&1; then
   echo "start_slam: ROS (rosrun) not found; source /opt/ros/melodic/setup.bash" >&2

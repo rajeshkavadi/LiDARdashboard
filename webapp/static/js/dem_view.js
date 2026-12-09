@@ -1,8 +1,12 @@
-/* Incremental DEM terrain viewer (Three.js r128).
+/* Incremental DSM surface viewer (Three.js r128).
  *
- * The DEM service sends a full grid once and then dirty rectangles.  Terrain
+ * The DSM service sends a full grid once and then dirty rectangles.  Terrain
  * is drawn as 32x32-cell block meshes: only blocks touched by a patch are
  * rebuilt, so the visualization stays independent of the full raster size.
+ *
+ * No-data cells (NaN or the nodata sentinel) never produce geometry, and a
+ * quad spanning an elevation step larger than MAJOR_STEP is skipped so a ghost
+ * outlier cannot stretch a triangle across the surface.
  *
  * Message layout: see webapp/protocol.py ("LVD1").
  */
@@ -13,6 +17,8 @@
   var HEADER_SIZE = 56;      // envelope (8) + fixed DEM header (48)
   var BLOCK = 32;
   var MAX_BLOCKS = 4096;
+  // Largest elevation difference (m) a rendered quad may bridge.
+  var DEFAULT_MAX_STEP = 1.5;
 
   var COLOR_STOPS = [
     [0.00, 0.15, 0.29, 0.86],
@@ -33,6 +39,7 @@
     this.originY = 0;
     this.resolution = 0.5;
     this.nodata = -9999;
+    this.maxStep = options.maxStep > 0 ? options.maxStep : DEFAULT_MAX_STEP;
     this.heights = null;
     this.stats = {};
     this.blocks = {};
@@ -160,11 +167,15 @@
     }
 
     if (x0 + w > this.width || y0 + h > this.height) return false;
+    var nodata = this.nodata;
     for (var r = 0; r < h; r++) {
       var dst = (y0 + r) * this.width + x0;
       var src = r * w;
       for (var c = 0; c < w; c++) {
-        this.heights[dst + c] = values[src + c];
+        var z = values[src + c];
+        // A no-data sentinel is not an elevation: store NaN so no geometry
+        // is built for that cell.
+        this.heights[dst + c] = (z === nodata) ? NaN : z;
       }
     }
     this._markDirty(x0, y0, w, h);
@@ -261,12 +272,18 @@
     var res = this.resolution;
     var invSpan = 1 / (range.max - range.min);
 
+    var maxStep = this.maxStep;
+
     function addCell(r, c) {
       var z00 = this.heights[r * this.width + c];
       var z10 = this.heights[r * this.width + c + 1];
       var z01 = this.heights[(r + 1) * this.width + c];
       var z11 = this.heights[(r + 1) * this.width + c + 1];
       if (!isFinite(z00) || !isFinite(z10) || !isFinite(z01) || !isFinite(z11)) return;
+      // Do not bridge a cliff (or a stray outlier) with a stretched triangle.
+      if (Math.abs(z00 - z11) > maxStep || Math.abs(z10 - z01) > maxStep ||
+          Math.abs(z00 - z10) > maxStep || Math.abs(z00 - z01) > maxStep ||
+          Math.abs(z11 - z10) > maxStep || Math.abs(z11 - z01) > maxStep) return;
       var x0 = this.originX + (c + 0.5) * res;
       var x1 = this.originX + (c + 1.5) * res;
       var y0 = this.originY + (r + 0.5) * res;

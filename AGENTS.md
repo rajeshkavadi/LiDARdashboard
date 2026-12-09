@@ -2637,3 +2637,147 @@ profile.
 * No test on the Nano or a second machine.
 * `~/pdal_dem/fastlio_ws` is outside this repository; the native-CustomMsg plan
   would change a build that is not tracked here.
+
+---
+
+# 2026-12-09 — DSM-only pipeline, converter/exporter vectorisation, loop closure off
+
+## Scope
+
+DTM (bare-earth) processing is **removed from the live path**. The dashboard now
+produces only a **DSM** (Digital Surface Model: highest robust surface per cell,
+including roofs/vegetation/terrain). Loop closure is **off by default**. The
+LiDAR→CustomMsg converter and the SLAM map exporter were vectorised.
+
+## DSM architecture (webapp/dem_service.py)
+
+No PDAL, no SMRF, no `GroundClassifier`, no `_match_ground`, no halo, no
+`pdal_failures` gate, no `ground_points.pcd`. NumPy only.
+
+Per batch (flush at **20,000 points or 2 s**, whichever comes first):
+
+1. **Trajectory corridor** — `TrajectoryCorridor(radius=30 m, cell=5 m)`.
+   Consumes `MAP_POSE` (type 3) and `MAP_TRAJECTORY` (type 2) from
+   `/internal/map/stream`; each new pose cell adds the radius square to a
+   packed-int64 cell set. Point membership is one `searchsorted`.
+2. **Voxel noise filter** — `voxel_neighbour_mask(voxel=0.3 m, 3x3x3,
+   min_neighbours=3)`: 27 vectorised membership tests against the sorted
+   occupied-voxel set.
+3. **Robust elevation** — `robust_cell_elevation(rank=3)`: per 0.5 m cell, the
+   3rd-highest z **within the batch**; cells with <3 points in the batch are
+   skipped.
+4. **Incremental grid** — `DemGrid` keeps `values`, `hits`, `previous`,
+   `last_batch`. A cell is published after **2 independent batch
+   contributions**. `last_batch` makes reprocessing the same batch a no-op.
+   The running value is the median of the last three accepted contributions
+   (not a max, not the first value). Once confirmed, a new value more than
+   `--max-jump` (3 m) from the estimate is rejected as an outlier.
+5. **Pit/spike diagnostics** — 5x5 neighbourhood median on the touched window.
+   Cells >1 m below the median are counted; only cells with `hits <= 2` are
+   masked (a repeatedly observed depression is kept). Cells >2 m above the
+   median are counted, never masked.
+
+Publishing is unchanged **LVD1**: `DEM_FULL` when the extent changes, `DEM_PATCH`
+rectangles otherwise; `NODATA = -9999`; unconfirmed cells are sent as NaN and
+the front end treats both as no-data.
+
+Status/`dem_meta.json` add `"surface": "dsm"` and DSM counters
+(`dsm_cells`, `seen_cells`, `batches`, corridor/noise/aggregation diagnostics,
+`pit_ratio`, `spike_ratio`, `flush_ms_p95`, `publish_latency_p95_s`). Ground-only
+fields (`ground_points`, `tiles_completed`, `pdal_version`) and the
+`/api/dem/export/ground.pcd` route are gone.
+
+GeoTIFF (`write_dsm_geotiff`) uses **tifffile** (already installed, 2020.9.3):
+Float32, `ModelPixelScale` (33550), `ModelTiepoint` (33922) at the north-west
+corner, `GeoKeyDirectory` (34735, projected / PixelIsArea), `GDAL_NODATA`
+(42113) = `-9999`, `GDAL_METADATA` (42112) = local-frame citation. Rows are
+flipped (TIFF row 0 = north). `read_dsm_geotiff` reads it back for tests.
+
+## Configuration defaults (dem_service.py / start_dem.sh)
+
+| Flag | Default |
+| --- | --- |
+| `--resolution` | 0.5 m |
+| `--flush-interval` | 2.0 s |
+| `--batch-points` | 20000 |
+| `--corridor-radius` / `--corridor-cell` | 30 m / 5 m |
+| `--voxel` / `--min-neighbors` | 0.3 m / 3 |
+| `--cell-rank` | 3 |
+| `--min-cell-hits` | 2 |
+| `--max-jump` | 3.0 m |
+| `--pit-depth` / `--spike-height` / `--pit-max-hits` | 1.0 m / 2.0 m / 2 |
+| `--export-interval` | 20 s (0 = off) |
+
+## SLAM performance changes
+
+- `scripts/start_slam.sh`: `LOOP_CLOSURE` default **0**.
+- `mid360_slam_web.launch`: `loop_closure` default **false** (enable with
+  `loop_closure:=true` / `LOOP_CLOSURE=1`).
+- `slam_ws/src/FAST_LIO/CMakeLists.txt` (submodule): upstream hardcoded
+  `SET(CMAKE_BUILD_TYPE "Debug")`, so `-DCMAKE_BUILD_TYPE=Release` was silently
+  ignored. It now respects an explicit value and defaults to **Release**.
+  Rebuild: `cd slam_ws && catkin_make -DCMAKE_BUILD_TYPE=Release`.
+  The binary used for the measurements below lives in
+  `~/pdal_dem/fastlio_ws` and its `CMakeCache.txt` already says
+  `CMAKE_BUILD_TYPE:STRING=Release`, `-O3 -DNDEBUG`; FAST_LIO submodule commit
+  `7cc4175` plus this local CMake change.
+- `livox_pc2_to_custom.py`: numpy scalar indexing replaced by `.tolist()`
+  arrays + one `CustomPoint` per point (ROS 1 has no typed message array).
+  Field layout, offsets, `timebase`, `offset_time`, ordering and `xfer_format=0`
+  are unchanged.
+- `slam_voxel.py` (new) + `slam_web_bridge.py`: the per-point `xrange` voxel
+  loop is now vectorised (`floor`, packed 21-bit keys, `lexsort`, `unique`
+  boundaries); only one set-membership test per unique voxel remains. Voxel
+  size, tile size, caps, drop accounting and the LVM1 payload are unchanged.
+
+## Front end
+
+`dem_view.js` renames DEM→DSM, treats the nodata sentinel as NaN (no geometry),
+and skips a quad whose corner elevation difference exceeds `maxStep`
+(default **1.5 m**, `options.maxStep`). `index.html`/`app.js` labels and the
+DSM counters were updated; the Ground PCD link was removed.
+
+## Tests
+
+```bash
+python3 -m unittest tests.test_dsm -v     # 20 DSM tests
+python2 tests/test_loop_closure.py -v     # pose-graph regression
+python3 -m py_compile webapp/*.py tests/test_dsm.py
+python2 -m py_compile slam_ws/src/lidar_slam_bridge/scripts/*.py
+bash -n scripts/*.sh
+```
+
+`tests/test_dem_halo.py` (DTM halo) was replaced by `tests/test_dsm.py`.
+`.gitignore` now ignores `*.pyc` and `__pycache__/`.
+
+## Measured results (2026-12-09, this host)
+
+- Converter, 19,968-point scan, Python 2.7: **115.4 → 31.8 ms** (3.6x).
+  Python 3 benchmark: 83.6 → 17.8 ms. Live: `/livox/lidar` 10.03 Hz,
+  `/livox/lidar_custom` 10.04 Hz, `/Odometry` 10.04 Hz, 0 dropped.
+- Full 967.5 s replay of `recording_204159` (Release FAST-LIO2, loop closure
+  off, NO_DEM): 9,618 states over 967.1 s = **9.94 Hz** (the earlier run on the
+  same bag registered 2.24 Hz). End-to-start 10 s window means: horizontal
+  **0.070 m**, 3-D **0.143 m**; gravity change **0.574°**, |g| 9.809 m/s².
+  CPU: `fastlio_mapping` ~90 %, converter ~80 %, exporter ~5 %, live bridge
+  ~5 %, Flask ~1 %; RAM 2.88/3.73 GB used, 0.70 GB swap. The exporter reached
+  its 2,000,000-voxel cap (148 tiles) and then dropped new voxels by design.
+- Exporter voxel packing, 19,968 points, Python 2.7: **243.2 → 17.5 ms**
+  (13.9x). Python 3: 151.0 → 9.0 ms.
+- DSM offline (`loop1/bag_map.pcd`, 1,474,701 points, 74 batches of 20k):
+  corridor keeps 97.7 %; noise filter 22,755 → 21,653 occupied cells; 11,299
+  published cells (49.7 % of raw, 52.2 % of noise-filtered). Per-batch median
+  **26.3 ms**, p95 66.1 ms; publish payload 216 KB; GeoTIFF 218x248 Float32.
+- DSM quality on that map: pit ratio 9.08 %, spike ratio 7.89 %, flat-patch
+  P1–P99 5.75 m, 114 cells at x>45 m. **Targets not met** — the input map is
+  the raw FAST-LIO2 map from the earlier 2.24 Hz run (ghost clusters, tilted
+  surface), not a clean loop-closed map. See `claude_answers.md` §14.
+
+## Constraints
+
+- Do not reintroduce PDAL/SMRF into the live DSM path.
+- Keep LVD1 byte layout and the `DEM_FULL`/`DEM_PATCH` semantics.
+- Keep `xfer_format=0` and the PointCloud2→CustomMsg adapter; native CustomMsg
+  would require rebuilding FAST-LIO2 against `livox_ros_driver2` and a
+  PointCloud2 adapter for the dashboard/recorder.
+- Laptop/Nano parity and hardware setup were not touched.

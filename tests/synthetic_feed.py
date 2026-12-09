@@ -173,10 +173,10 @@ class Feed(object):
                 "origin": [origin_x, origin_y],
                 "min_elevation": float(np.min(terrain)),
                 "max_elevation": float(np.max(terrain)),
-                "ground_points": 42000 + self.batch * 37,
-                "tiles_completed": 12 + self.batch // 4,
+                "surface": "dsm",
+                "dsm_cells": 42000 + self.batch * 37,
                 "batches": self.batch,
-                "pdal_version": "synthetic-test",
+                "points_received": 20000 * self.batch,
                 "updated_at": time.time(),
             }).encode("utf-8"), binary=False)
             self.stop.wait(0.7)

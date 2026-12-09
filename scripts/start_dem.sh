@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Start the incremental DEM/terrain worker.
+# Start the incremental DSM (Digital Surface Model) worker.
 #
-# It reads the global map from the backend over loopback and classifies ground
-# with PDAL (vendored copy used automatically when PDAL is not on PATH).  It is
-# a separate process, so a slow DEM can never delay LiDAR, SLAM or the viewer.
+# It reads the global map and trajectory from the backend over loopback and
+# builds a surface grid with NumPy only (no PDAL, no ground classification).
+# It is a separate process, so a slow DSM can never delay LiDAR, SLAM or the
+# viewer.  See webapp/dem_service.py for the stage pipeline and options.
 #
 # Environment:
 #   DEM_RESOLUTION  cell size in metres            (default 0.5)
 #   LIDAR_DEM_DIR   output directory for exports   (default /tmp/lidar_dem)
 #   LIDAR_DEM_BACKEND backend URL                  (default http://127.0.0.1:5000)
-#   LIDAR_PDAL_BIN  explicit pdal binary
+#   (extra flags are forwarded, e.g. --corridor-radius 30 --voxel 0.3)
 set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"

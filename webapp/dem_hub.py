@@ -1,9 +1,9 @@
-"""DEM raster store.
+"""DSM raster store.
 
-The DEM service (a separate process) owns PDAL processing.  It sends complete
-grids when the extent/resolution changes and small dirty rectangles otherwise.
-The backend keeps the authoritative copy, serves it to browsers and exposes it
-for export.
+The DSM service (a separate process) owns all surface processing.  It sends
+complete grids when the extent/resolution changes and small dirty rectangles
+otherwise.  The backend keeps the authoritative copy, serves it to browsers and
+exposes it for export.  The wire protocol (LVD1) is unchanged.
 """
 
 import collections
@@ -22,6 +22,7 @@ class DemHub(object):
         self._grid = None
         self._meta = None
         self._status = {
+            "surface": "dsm",
             "status": "starting",
             "coordinate_mode": "LOCALIZED",
             "resolution": 0.0,
@@ -30,10 +31,8 @@ class DemHub(object):
             "origin": None,
             "min_elevation": None,
             "max_elevation": None,
-            "ground_points": 0,
-            "tiles_completed": 0,
+            "dsm_cells": 0,
             "batches": 0,
-            "pdal_version": None,
             "error": None,
             "updated_at": None,
         }
@@ -83,10 +82,21 @@ class DemHub(object):
 
     def update_status(self, status):
         with self._cond:
-            for key in ("status", "coordinate_mode", "resolution", "width",
-                        "height", "ground_points", "tiles_completed", "batches",
-                        "pdal_version", "error", "min_elevation",
-                        "max_elevation"):
+            # Only keys the service really owns are copied, plus the optional
+            # DSM diagnostics, so an old/unknown payload cannot inject fields.
+            for key in ("surface", "status", "coordinate_mode", "resolution",
+                        "width", "height", "dsm_cells", "seen_cells",
+                        "batches", "error", "min_elevation", "max_elevation",
+                        "points_received", "points_corridor",
+                        "points_noise_rejected", "points_aggregated",
+                        "corridor_radius_m", "corridor_cells",
+                        "trajectory_poses", "corridor_active",
+                        "flush_interval_s", "batch_points", "voxel_size_m",
+                        "min_neighbours", "min_cell_hits", "aggregation",
+                        "outliers_rejected", "pit_cells", "pit_ratio",
+                        "spike_cells", "spike_ratio", "pit_masked",
+                        "buffer_points", "flush_ms_last", "flush_ms_p95",
+                        "publish_latency_p95_s"):
                 if key in status:
                     self._status[key] = status[key]
             if "origin" in status:

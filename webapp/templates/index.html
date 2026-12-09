@@ -19,7 +19,7 @@
       <button class="tab active" data-tab="dashboard" role="tab">Dashboard</button>
       <button class="tab" data-tab="rviz" role="tab">RViz</button>
       <button class="tab" data-tab="view" role="tab">View</button>
-      <button class="tab" data-tab="dem" role="tab">DEM</button>
+      <button class="tab" data-tab="dem" role="tab">DSM</button>
     </nav>
     <div class="topbar-status">
       <span class="pill" id="pill-lidar"><i class="dot"></i>LiDAR</span>
@@ -33,7 +33,7 @@
     <section class="tab-panel active" id="tab-dashboard">
       <div class="panel-head">
         <h1>System Dashboard</h1>
-        <p>Live status of the LiDAR, IMU, ROS bridge, FAST-LIO2 mapping, DEM processing and remote access.</p>
+        <p>Live status of the LiDAR, IMU, ROS bridge, FAST-LIO2 mapping, DSM processing and remote access.</p>
       </div>
 
       <div class="card-grid">
@@ -114,12 +114,12 @@
         </article>
 
         <article class="card">
-          <div class="card-head"><h2>DEM</h2><span class="badge" id="badge-dem">—</span></div>
+          <div class="card-head"><h2>DSM</h2><span class="badge" id="badge-dem">—</span></div>
           <div class="metric" id="metric-dem">Idle</div>
           <dl class="kv">
             <div><dt>Resolution</dt><dd id="kv-dem-res">—</dd></div>
-            <div><dt>Ground points</dt><dd id="kv-dem-ground">0</dd></div>
-            <div><dt>Completed tiles</dt><dd id="kv-dem-tiles">0</dd></div>
+            <div><dt>DSM cells</dt><dd id="kv-dem-ground">0</dd></div>
+            <div><dt>Batches</dt><dd id="kv-dem-tiles">0</dd></div>
             <div><dt>Elevation range</dt><dd id="kv-dem-range">—</dd></div>
             <div><dt>Coordinates</dt><dd id="kv-dem-mode">LOCALIZED</dd></div>
           </dl>
@@ -252,7 +252,7 @@ rostopic hz /livox/imu</code></pre>
       </div>
     </section>
 
-    <!-- ===================== DEM ===================== -->
+    <!-- ===================== DSM ===================== -->
     <section class="tab-panel" id="tab-dem">
       <div class="dem-toolbar">
         <div class="dem-stats">
@@ -260,13 +260,12 @@ rostopic hz /livox/imu</code></pre>
           <span class="dem-chip"><b id="dem-resolution">—</b> resolution</span>
           <span class="dem-chip"><b id="dem-min">—</b> min elev</span>
           <span class="dem-chip"><b id="dem-max">—</b> max elev</span>
-          <span class="dem-chip"><b id="dem-ground">0</b> ground pts</span>
-          <span class="dem-chip"><b id="dem-tiles">0</b> tiles</span>
+          <span class="dem-chip"><b id="dem-ground">0</b> dsm cells</span>
+          <span class="dem-chip"><b id="dem-tiles">0</b> batches</span>
           <span class="dem-chip coord"><b id="dem-mode">LOCALIZED</b> coordinates</span>
         </div>
         <div class="dem-actions">
-          <a class="tool-btn" href="/api/dem/export.tif">GeoTIFF</a>
-          <a class="tool-btn" href="/api/dem/export/ground.pcd">Ground PCD</a>
+          <a class="tool-btn" href="/api/dem/export.tif">DSM GeoTIFF</a>
           <a class="tool-btn" href="/api/dem/export.json">Metadata</a>
         </div>
       </div>
@@ -274,17 +273,17 @@ rostopic hz /livox/imu</code></pre>
       <div class="canvas-wrap dem-canvas-wrap">
         <canvas id="dem-canvas"></canvas>
         <div class="hud hud-top-left">
-          <span class="view-readout">DEM · LOCALIZED</span>
-          <span class="hud-sub" id="dem-sub">incremental terrain from FAST-LIO2 global points</span>
+          <span class="view-readout">DSM · LOCALIZED</span>
+          <span class="hud-sub" id="dem-sub">incremental surface from FAST-LIO2 global points</span>
         </div>
         <div class="hud hud-top-right">
-          <span class="hud-stat"><b id="dem-hud-ground">0</b> ground</span>
-          <span class="hud-stat"><b id="dem-hud-tiles">0</b> tiles</span>
+          <span class="hud-stat"><b id="dem-hud-ground">0</b> cells</span>
+          <span class="hud-stat"><b id="dem-hud-tiles">0</b> batches</span>
           <span class="hud-stat"><b id="dem-hud-res">—</b> res</span>
-          <span class="hud-stat"><i class="dot" id="dem-dot"></i><span id="dem-hud-status">DEM</span></span>
+          <span class="hud-stat"><i class="dot" id="dem-dot"></i><span id="dem-hud-status">DSM</span></span>
         </div>
         <div class="hud hud-bottom-left" id="dem-legend">
-          <span class="legend-title">ELEVATION (LOCAL Z, m)</span>
+          <span class="legend-title">DSM ELEVATION (LOCAL Z, m)</span>
           <span class="legend-bar"></span>
           <span class="legend-range"><b id="dem-legend-min">—</b><b id="dem-legend-max">—</b></span>
         </div>
@@ -293,7 +292,7 @@ rostopic hz /livox/imu</code></pre>
         </div>
         <div class="canvas-overlay" id="dem-overlay">
           <div class="spinner"></div>
-          <p id="dem-overlay-text">Waiting for the DEM service…</p>
+          <p id="dem-overlay-text">Waiting for the DSM service…</p>
           <small id="dem-overlay-hint">Start <code>scripts/start_dem.sh</code> after FAST-LIO2 is mapping.</small>
         </div>
       </div>

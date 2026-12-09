@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Incremental DEM service for the LiDAR dashboard.
+"""Incremental DSM (Digital Surface Model) service for the LiDAR dashboard.
 
 The service reads the globally transformed point cloud that the SLAM pipeline
-already produced (same stream the browser gets on /ws/map) and keeps a local
-terrain grid up to date.  It is a separate process, so it can never block LiDAR
-acquisition, SLAM, live rendering or WebSocket delivery.
+already produced (the same stream the browser gets on /ws/map), together with
+the trajectory/pose messages, and keeps a local *surface* grid up to date.
 
-Pipeline per region:
-    accumulate points in 20 m spatial tiles
-    -> classify ground (PDAL filters.smrf when available, otherwise a numpy
-       morphological filter)
-    -> commit only the centre tile (the 3x3 neighbourhood is used as a halo, so
-       tile borders classify consistently)
-    -> aggregate the lowest ground return per DEM cell
-    -> send a FULL grid on extent change, PATCH rectangles otherwise
+DTM (bare-earth) processing was removed: there is no ground classification, no
+PDAL, no SMRF and no ground point extraction any more.  The DSM keeps the
+highest robust surface per cell (roofs, vegetation, terrain -- whatever the
+sensor saw).
+
+Pipeline per batch:
+
+    accumulate TILE_ADD points          (flush after N points or T seconds)
+    -> Stage 1  trajectory corridor filter      (30 m, 5 m lookup grid)
+    -> Stage 2  voxel neighbourhood noise filter (0.3 m, 3x3x3, >=3 occupied)
+    -> Stage 3  robust elevation per 0.5 m cell  (3rd highest z in the batch)
+    -> Stage 4  incremental robust aggregation  (median of last batches,
+                                                >=2 independent contributions)
+    -> Stage 5  pit / spike diagnostics          (5x5 neighbourhood median)
+    -> send a FULL grid on extent change, PATCH rectangles otherwise (LVD1)
 
 Coordinates are LOCAL metres in the SLAM map frame.  No CRS, no GPS, no
 latitude/longitude is created anywhere in this file.
@@ -23,13 +29,11 @@ Run:
 """
 
 import argparse
-import glob
+import collections
 import json
 import math
 import os
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -41,262 +45,209 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import protocol  # noqa: E402
 
 NODATA = -9999.0
+SURFACE = "dsm"
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# 21 bits per axis: packs a voxel/cell index triple into one int64.
+_AXIS_BITS = 21
+_AXIS_MASK = (1 << _AXIS_BITS) - 1
+
+
+def _pack3(a, b, c):
+    """Pack three non-negative index arrays into one int64 key."""
+    return ((a.astype(np.int64) << (_AXIS_BITS * 2)) |
+            (b.astype(np.int64) << _AXIS_BITS) |
+            c.astype(np.int64))
+
 
 # ---------------------------------------------------------------------------
-# Ground classification
+# Stage 1 - trajectory corridor
 # ---------------------------------------------------------------------------
-def find_pdal():
-    """Locate a usable pdal binary (PATH first, then the vendored copy)."""
-    for path in os.environ.get("LIDAR_PDAL", "").split(os.pathsep):
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
-            return path
-    for candidate in ("pdal",):
-        for directory in os.environ.get("PATH", "").split(os.pathsep):
-            full = os.path.join(directory, candidate)
-            if os.path.isfile(full) and os.access(full, os.X_OK):
-                return full
-    vendored = os.path.join(PROJECT_ROOT, "vendor", "pdal", "usr", "bin",
-                            "pdal")
-    if os.path.isfile(vendored) and os.access(vendored, os.X_OK):
-        return vendored
-    return None
+class TrajectoryCorridor(object):
+    """Keep points within ``radius`` metres of the SLAM trajectory.
 
+    Membership is tested against a coarse ``cell`` grid (default 5 m) so a
+    point costs one integer lookup instead of a comparison against every pose.
+    The set of corridor cells is built incrementally: each newly seen pose cell
+    contributes the (radius/cell) square around it, which for a union is exact.
+    """
 
-def pdal_env(pdal_path):
-    """Environment for the vendored PDAL build (it ships its own libs)."""
-    env = dict(os.environ)
-    root = os.path.abspath(os.path.join(os.path.dirname(pdal_path), ".."))
-    libs = [os.path.join(root, "lib"), os.path.join(root, "lib",
-                                                   "x86_64-linux-gnu")]
-    existing = env.get("LD_LIBRARY_PATH", "")
-    env["LD_LIBRARY_PATH"] = ":".join(
-        [p for p in libs + [existing] if p])
-    return env
-
-
-class GroundClassifier(object):
-    """PDAL SMRF with a numpy fallback; never raises into the pipeline."""
-
-    def __init__(self, pdal_bin=None, cell=1.0, slope=0.15, threshold=0.3,
-                 window=18.0):
-        self.pdal = pdal_bin if pdal_bin is not None else find_pdal()
+    def __init__(self, radius=30.0, cell=5.0):
+        self.radius = float(radius)
         self.cell = float(cell)
-        self.slope = float(slope)
-        self.threshold = float(threshold)
-        self.window = float(window)
-        self.version = "numpy-fallback"
-        self.last_error = None
-        self.pdal_failures = 0
-        if self.pdal:
-            try:
-                output = subprocess.check_output(
-                    [self.pdal, "--version"], stderr=subprocess.STDOUT,
-                    env=pdal_env(self.pdal), timeout=20)
-                text = output.decode("utf-8", "replace").splitlines()
-                for line in text:
-                    if line.strip().startswith("pdal"):
-                        self.version = line.strip()
-                        break
-            except Exception as exc:  # noqa: BLE001 - keep the fallback
-                self.last_error = "pdal unavailable: %s" % exc
-                self.pdal = None
+        self._span = int(math.ceil(self.radius / self.cell))
+        self._cells = set()
+        self._seen = set()
+        self._array = np.zeros(0, dtype=np.int64)
+        self._dirty = False
+        self.poses = 0
 
-    # -- public -----------------------------------------------------------
-    def classify(self, points):
-        """Return a boolean mask of ground points for an (N, 3) array."""
-        if points.shape[0] < 30:
-            return np.zeros(points.shape[0], dtype=bool)
-        if self.pdal and self.pdal_failures < 5:
-            mask = self._pdal_mask(points)
-            if mask is not None:
-                return mask
-        return self._numpy_mask(points)
+    @property
+    def enabled(self):
+        return self.poses > 0 and self.radius > 0
 
-    # -- pdal -------------------------------------------------------------
-    def _pdal_mask(self, points):
-        tempdir = tempfile.mkdtemp(prefix="lidar_dem_")
-        src = os.path.join(tempdir, "points.ply")
-        dst = os.path.join(tempdir, "ground.txt")
-        pipeline_path = os.path.join(tempdir, "pipeline.json")
-        try:
-            _write_ply(src, points)
-            pipeline = {
-                "pipeline": [
-                    {"type": "readers.ply", "filename": src},
-                    {"type": "filters.smrf",
-                     "scalar": 1.2,
-                     "slope": self.slope,
-                     "threshold": self.threshold,
-                     "window": self.window,
-                     "cell": self.cell},
-                    {"type": "filters.range", "limits": "Classification[2:2]"},
-                    {"type": "writers.text", "filename": dst,
-                     "order": "X,Y,Z"},
-                ]
-            }
-            with open(pipeline_path, "w") as handle:
-                json.dump(pipeline, handle)
-            subprocess.check_output(
-                [self.pdal, "pipeline", pipeline_path],
-                stderr=subprocess.STDOUT, env=pdal_env(self.pdal),
-                timeout=120)
-            ground = _read_xyz_text(dst)
-            if ground is None or ground.size == 0:
-                self.pdal_failures += 1
-                return np.zeros(points.shape[0], dtype=bool)
-            self.last_error = None
-            return _match_ground(points, ground)
-        except Exception as exc:  # noqa: BLE001 - fall back to numpy
-            self.pdal_failures += 1
-            self.last_error = "pdal failed: %s" % exc
-            return None
-        finally:
-            for name in ("points.ply", "ground.txt", "pipeline.json"):
-                try:
-                    os.unlink(os.path.join(tempdir, name))
-                except OSError:
-                    pass
-            try:
-                os.rmdir(tempdir)
-            except OSError:
-                pass
-
-    # -- numpy fallback ---------------------------------------------------
-    def _numpy_mask(self, points):
-        """Morphological ground filter (lowest surface + slope tolerance)."""
-        cell = self.cell
-        xy = points[:, :2]
-        origin = xy.min(axis=0)
-        indices = np.floor((xy - origin) / cell).astype(np.int64)
-        width = int(indices[:, 0].max()) + 1
-        height = int(indices[:, 1].max()) + 1
-        if width * height > 4000000:
-            # Too wide: coarsen the support grid to keep memory bounded.
-            cell *= math.sqrt(width * height / 4000000.0)
-            indices = np.floor((xy - origin) / cell).astype(np.int64)
-            width = int(indices[:, 0].max()) + 1
-            height = int(indices[:, 1].max()) + 1
-        lowest = np.full((height, width), np.nan, dtype=np.float32)
-        np.fmin.at(lowest, (indices[:, 1], indices[:, 0]),
-                   points[:, 2].astype(np.float32))
-
-        # Neighbourhood minimum: a point is ground if it is close to the lowest
-        # surface of its surroundings, allowing a slope over one cell.
-        padded = np.pad(lowest, 1, mode="constant", constant_values=np.nan)
-        neighbour = lowest.copy()
-        for dy in (0, 1, 2):
-            for dx in (0, 1, 2):
-                candidate = padded[dy:dy + height, dx:dx + width]
-                neighbour = np.fmin(neighbour, candidate)
-        allowed = neighbour + self.threshold + self.slope * cell
-        limit = allowed[indices[:, 1], indices[:, 0]]
-        mask = np.zeros(points.shape[0], dtype=bool)
-        valid = np.isfinite(limit)
-        mask[valid] = points[valid, 2] <= limit[valid]
-        return mask
-
-
-def _write_ply(path, points):
-    """Write a binary little-endian PLY, the fastest lossless PLY for PDAL."""
-    points = np.ascontiguousarray(points[:, :3], dtype="<f4")
-    header = ("ply\nformat binary_little_endian 1.0\n"
-              "element vertex %d\n"
-              "property float x\nproperty float y\n"
-              "property float z\nend_header\n" % points.shape[0])
-    with open(path, "wb") as handle:
-        handle.write(header.encode("ascii"))
-        handle.write(points.tobytes())
-
-
-def _write_points_text(handle, points, fmt):
-    """Append numeric rows to a text handle.
-
-    numpy 1.13 refuses ``savetxt`` on an open file object with a float format
-    string, so the rows go through a temporary file and are copied across.
-    """
-    fd, temp = tempfile.mkstemp(prefix="lidar_dem_pts_")
-    os.close(fd)
-    try:
-        np.savetxt(temp, np.ascontiguousarray(points[:, :3],
-                                               dtype=np.float32), fmt=fmt)
-        with open(temp, "r") as source:
-            while True:
-                chunk = source.read(1 << 20)
-                if not chunk:
-                    break
-                handle.write(chunk)
-    finally:
-        try:
-            os.unlink(temp)
-        except OSError:
-            pass
-
-
-def _read_xyz_text(path):
-    """Read the CSV produced by PDAL's writers.text (X,Y,Z)."""
-    if not os.path.isfile(path):
-        return None
-    rows = []
-    with open(path) as handle:
-        for line in handle:
-            line = line.strip()
-            if not line or line.startswith('"X"') or line.lower().startswith(
-                    "x,y"):
+    def add(self, points):
+        """Add trajectory positions ((N,3) or (N,2) array) to the corridor."""
+        if points is None or len(points) == 0:
+            return
+        points = np.asarray(points, dtype=np.float64)
+        ix = np.floor(points[:, 0] / self.cell).astype(np.int64)
+        iy = np.floor(points[:, 1] / self.cell).astype(np.int64)
+        self.poses += int(points.shape[0])
+        radius2 = self.radius * self.radius
+        span = self._span
+        for cx, cy in set(zip(ix.tolist(), iy.tolist())):
+            if (cx, cy) in self._seen:
                 continue
-            parts = line.replace('"', "").split(",")
-            if len(parts) < 3:
-                parts = line.split()
-            if len(parts) < 3:
-                continue
-            try:
-                rows.append((float(parts[0]), float(parts[1]), float(parts[2])))
-            except ValueError:
-                continue
-    if not rows:
-        return np.zeros((0, 3), dtype=np.float64)
-    return np.asarray(rows, dtype=np.float64)
+            self._seen.add((cx, cy))
+            for dx in range(-span, span + 1):
+                for dy in range(-span, span + 1):
+                    gx = cx + dx
+                    gy = cy + dy
+                    # Reject grid cells whose nearest corner is outside radius.
+                    px = max(abs(dx) - 0.5, 0) * self.cell
+                    py = max(abs(dy) - 0.5, 0) * self.cell
+                    if px * px + py * py > radius2:
+                        continue
+                    key = (gx, gy)
+                    if key not in self._cells:
+                        self._cells.add(key)
+                        self._dirty = True
 
+    def _grid_array(self):
+        if self._dirty:
+            # Shift into the positive quadrant so the packed key stays unique.
+            self._array = np.sort(np.fromiter(
+                (((a + (1 << 20)) << _AXIS_BITS) | (b + (1 << 20))
+                 for a, b in self._cells), dtype=np.int64, count=len(self._cells)))
+            self._dirty = False
+        return self._array
 
-def _match_ground(points, ground, tolerance=0.01):
-    """Boolean mask selecting ``points`` that appear in the classified set.
+    def contains(self, x, y):
+        """Boolean mask of points inside the corridor (all True if disabled)."""
+        x = np.asarray(x, dtype=np.float64)
+        if not self.enabled:
+            return np.ones(x.shape[0], dtype=bool)
+        cells = self._grid_array()
+        if cells.size == 0:
+            return np.zeros(x.shape[0], dtype=bool)
+        key = (((np.floor(x / self.cell).astype(np.int64) + (1 << 20))
+                << _AXIS_BITS) |
+               (np.floor(np.asarray(y) / self.cell).astype(np.int64)
+                + (1 << 20)))
+        pos = np.searchsorted(cells, key)
+        np.clip(pos, 0, cells.size - 1, out=pos)
+        return cells[pos] == key
 
-    PDAL only returns the surviving ground coordinates, so they are matched
-    back by quantised position.  Both arrays originate from the same values
-    (the text round-trip is accurate to 1 mm), so quantising at 1 cm is safe.
-    """
-    if ground.shape[0] == 0:
-        return np.zeros(points.shape[0], dtype=bool)
-    scale = 1.0 / max(tolerance, 1e-3)
-    ground_keys = np.round(ground[:, :3] * scale).astype(np.int64)
-    point_keys = np.round(points[:, :3] * scale).astype(np.int64)
-    order = np.lexsort((ground_keys[:, 2], ground_keys[:, 1],
-                        ground_keys[:, 0]))
-    flat = np.ascontiguousarray(ground_keys[order]).view(
-        [("x", np.int64), ("y", np.int64), ("z", np.int64)]).ravel()
-    query = np.ascontiguousarray(point_keys).view(
-        [("x", np.int64), ("y", np.int64), ("z", np.int64)]).ravel()
-    index = np.searchsorted(flat, query)
-    index = np.clip(index, 0, flat.size - 1)
-    return flat[index] == query
+    def reset(self):
+        self._cells = set()
+        self._seen = set()
+        self._array = np.zeros(0, dtype=np.int64)
+        self._dirty = False
+        self.poses = 0
 
 
 # ---------------------------------------------------------------------------
-# DEM grid
+# Stage 2 - voxel neighbourhood noise filter
+# ---------------------------------------------------------------------------
+def voxel_neighbour_mask(points, voxel=0.3, min_neighbours=3):
+    """Keep points whose 3x3x3 voxel neighbourhood holds >= N occupied voxels.
+
+    Fully vectorised: 27 offset membership tests against the sorted set of
+    occupied voxel keys (``searchsorted``), never a per-point Python loop.
+    """
+    count = points.shape[0]
+    if count == 0:
+        return np.zeros(0, dtype=bool)
+    if voxel <= 0 or min_neighbours <= 1:
+        return np.ones(count, dtype=bool)
+    idx = np.floor(points[:, :3] / voxel).astype(np.int64)
+    # +1 keeps every -1 neighbour offset non-negative (readable in 21 bits).
+    idx = idx - idx.min(axis=0) + 1
+    if idx.max() >= _AXIS_MASK:
+        idx = np.clip(idx, 0, _AXIS_MASK - 1)
+    key = _pack3(idx[:, 0], idx[:, 1], idx[:, 2])
+    occupied = np.unique(key)
+    a = occupied >> (_AXIS_BITS * 2)
+    b = (occupied >> _AXIS_BITS) & _AXIS_MASK
+    c = occupied & _AXIS_MASK
+    counts = np.zeros(occupied.shape[0], dtype=np.uint8)
+    for da in (-1, 0, 1):
+        pa = a + da
+        for db in (-1, 0, 1):
+            pb = b + db
+            for dc in (-1, 0, 1):
+                pc = c + dc
+                query = _pack3(pa, pb, pc)
+                pos = np.searchsorted(occupied, query)
+                np.clip(pos, 0, occupied.size - 1, out=pos)
+                counts += (occupied[pos] == query)
+    keep = counts >= min_neighbours
+    pos = np.searchsorted(occupied, key)
+    return keep[pos]
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 - robust elevation per DSM cell
+# ---------------------------------------------------------------------------
+def robust_cell_elevation(points, resolution, origin_x, origin_y, rank=3):
+    """Return (x, y, z) of the ``rank``-th highest point per DSM cell.
+
+    Cells with fewer than ``rank`` points in this batch are ignored: a single
+    stray return can never define a surface on its own.  The picked point's
+    own coordinates are returned so the caller can re-index it after the grid
+    origin shifts.
+    """
+    empty = np.zeros(0, dtype=np.float64)
+    if points.shape[0] < rank:
+        return empty, empty, empty
+    ix = np.floor((points[:, 0] - origin_x) / resolution).astype(np.int64)
+    iy = np.floor((points[:, 1] - origin_y) / resolution).astype(np.int64)
+    cell = _pack3(ix - ix.min() + 1, iy - iy.min() + 1,
+                  np.zeros(points.shape[0], dtype=np.int64))
+    z = points[:, 2].astype(np.float32)
+    order = np.lexsort((z, cell))
+    cell = cell[order]
+    z = z[order]
+    unique, first, counts = np.unique(cell, return_index=True,
+                                      return_counts=True)
+    enough = counts >= rank
+    if not enough.any():
+        return empty, empty, empty
+    pick = (first[enough] + counts[enough] - rank).astype(np.int64)
+    source = points[order][pick]
+    return source[:, 0], source[:, 1], z[pick]
+
+
+# ---------------------------------------------------------------------------
+# DEM/DSM grid
 # ---------------------------------------------------------------------------
 class DemGrid(object):
-    """Sparse-in-Y, dense-in-memory elevation grid in LOCAL coordinates."""
+    """Sparse-in-Y, dense-in-memory elevation grid in LOCAL coordinates.
 
-    def __init__(self, resolution=0.5, origin_x=0.0, origin_y=0.0):
+    Besides the published elevation raster it tracks, per cell, how many
+    independent batches contributed and the previous estimate, so the running
+    value is a robust median of the last three contributions rather than a
+    maximum (a max would keep a single high ghost point forever).
+    """
+
+    def __init__(self, resolution=0.5, origin_x=0.0, origin_y=0.0,
+                 min_hits=2, max_jump=3.0):
         self.extent_changed = False
         self.resolution = float(resolution)
         self.origin_x = float(origin_x)
         self.origin_y = float(origin_y)
         self.width = 0
         self.height = 0
+        self.min_hits = int(min_hits)
+        self.max_jump = float(max_jump)
         self.values = np.zeros((0, 0), dtype=np.float32)
+        self.hits = np.zeros((0, 0), dtype=np.int32)
+        self.previous = np.zeros((0, 0), dtype=np.float32)
+        self.last_batch = np.zeros((0, 0), dtype=np.int64)
+        self.outliers = 0
 
+    # -- growth -----------------------------------------------------------
     def _ensure(self, ix_min, ix_max, iy_min, iy_max):
         """Grow the grid (origin shifts west/south) to contain the indices."""
         changed = False
@@ -308,8 +259,7 @@ class DemGrid(object):
                 * self.resolution
             self.origin_y = self.origin_y + iy_min * self.resolution - pad // 2 \
                 * self.resolution
-            self.values = np.full((self.height, self.width), np.nan,
-                                  dtype=np.float32)
+            self._allocate(self.height, self.width)
             return True
         shift_x = max(0, -ix_min + 4)
         shift_y = max(0, -iy_min + 4)
@@ -318,11 +268,13 @@ class DemGrid(object):
         if shift_x or shift_y or grow_x or grow_y:
             new_width = self.width + shift_x + grow_x
             new_height = self.height + shift_y + grow_y
-            new_values = np.full((new_height, new_width), np.nan,
-                                 dtype=np.float32)
-            new_values[shift_y:shift_y + self.height,
-                       shift_x:shift_x + self.width] = self.values
-            self.values = new_values
+            old = (self.values, self.hits, self.previous, self.last_batch)
+            self._allocate(new_height, new_width)
+            for name, array in zip(
+                    ("values", "hits", "previous", "last_batch"), old):
+                target = getattr(self, name)
+                target[shift_y:shift_y + self.height,
+                       shift_x:shift_x + self.width] = array
             self.width = new_width
             self.height = new_height
             self.origin_x -= shift_x * self.resolution
@@ -330,38 +282,236 @@ class DemGrid(object):
             changed = True
         return changed
 
-    def update(self, points):
-        """Aggregate the lowest ground return per cell. Returns dirty bbox."""
-        if points.shape[0] == 0:
+    def _allocate(self, height, width):
+        self.values = np.full((height, width), np.nan, dtype=np.float32)
+        self.hits = np.zeros((height, width), dtype=np.int32)
+        self.previous = np.full((height, width), np.nan, dtype=np.float32)
+        self.last_batch = np.full((height, width), -1, dtype=np.int64)
+
+    # -- aggregation ------------------------------------------------------
+    def cell_indices(self, xs, ys):
+        return (np.floor((np.asarray(xs, dtype=np.float64) - self.origin_x) /
+                         self.resolution).astype(np.int64),
+                np.floor((np.asarray(ys, dtype=np.float64) - self.origin_y) /
+                         self.resolution).astype(np.int64))
+
+    def aggregate(self, xs, ys, elevation, batch_id):
+        """Merge one batch's per-cell elevation estimates.
+
+        ``batch_id`` makes reprocessing the same batch a no-op, so a replay or
+        a duplicate delivery cannot inflate a cell's hit count.
+        Returns the touched bbox or None.
+        """
+        if len(xs) == 0:
             return None
-        ix = np.floor((points[:, 0] - self.origin_x) / self.resolution).astype(
-            np.int64)
-        iy = np.floor((points[:, 1] - self.origin_y) / self.resolution).astype(
-            np.int64)
+        ix, iy = self.cell_indices(xs, ys)
         changed = self._ensure(int(ix.min()), int(ix.max()),
                                int(iy.min()), int(iy.max()))
-        ix = np.floor((points[:, 0] - self.origin_x) / self.resolution).astype(
-            np.int64)
-        iy = np.floor((points[:, 1] - self.origin_y) / self.resolution).astype(
-            np.int64)
-        valid = ((ix >= 0) & (ix < self.width) & (iy >= 0) & (iy < self.height))
+        ix, iy = self.cell_indices(xs, ys)  # origin may have shifted
+        valid = ((ix >= 0) & (ix < self.width) & (iy >= 0) &
+                 (iy < self.height))
         if not valid.any():
             return None
         ix = ix[valid]
         iy = iy[valid]
-        z = points[valid, 2].astype(np.float32)
-        np.fmin.at(self.values, (iy, ix), z)
+        z = np.asarray(elevation, dtype=np.float32)[valid]
+        flat_index = (iy * self.width + ix).astype(np.int64)
+
+        values = self.values.reshape(-1)
+        hits = self.hits.reshape(-1)
+        previous = self.previous.reshape(-1)
+        last_batch = self.last_batch.reshape(-1)
+
+        fresh = last_batch[flat_index] != batch_id
+        flat_index = flat_index[fresh]
+        z = z[fresh]
+        if flat_index.size == 0:
+            self.extent_changed = changed
+            return None
+
+        seen = hits[flat_index]
+        first = seen == 0
+        if first.any():
+            idx = flat_index[first]
+            values[idx] = z[first]
+            previous[idx] = z[first]
+            hits[idx] = 1
+        update = ~first
+        if update.any():
+            idx = flat_index[update]
+            new_z = z[update]
+            estimate = values[idx]
+            prior = previous[idx]
+            median = np.median(np.stack((estimate, prior, new_z), axis=1),
+                               axis=1).astype(np.float32)
+            jump = np.abs(new_z - estimate)
+            reject = (seen[update] >= self.min_hits) & (jump > self.max_jump)
+            self.outliers += int(reject.sum())
+            accept = ~reject
+            if accept.any():
+                target = idx[accept]
+                # `previous` is the *last accepted contribution*, so the
+                # running estimate is a genuine median of the last three
+                # independent batch values rather than a frozen first value.
+                previous[target] = new_z[accept]
+                values[target] = median[accept]
+                hits[target] = seen[update][accept] + 1
+        last_batch[flat_index] = batch_id
         self.extent_changed = changed
         return (int(ix.min()), int(iy.min()), int(ix.max()), int(iy.max()))
 
+    # -- diagnostics ------------------------------------------------------
+    def valid_mask(self):
+        return self.hits >= self.min_hits
+
+    def publish_slice(self, x0, y0, w, h):
+        """Float32 raster slice with no-data for unconfirmed cells."""
+        block = np.array(self.values[y0:y0 + h, x0:x0 + w], dtype=np.float32,
+                         copy=True)
+        unconfirmed = self.hits[y0:y0 + h, x0:x0 + w] < self.min_hits
+        block[unconfirmed] = np.nan
+        return block
+
+    def pit_spike_report(self, bbox, pit_depth=1.0, spike_height=2.0,
+                         window=2, pit_max_hits=2):
+        """5x5 neighbourhood median analysis of the touching bbox.
+
+        A cell more than ``pit_depth`` below the median of its 5x5 neighbours
+        is only *masked* when it also has few contributions (``pit_max_hits``):
+        a genuine pit seen repeatedly is kept.  Cells more than
+        ``spike_height`` above the median are counted, not masked.
+        """
+        if self.width == 0 or bbox is None:
+            return None
+        x0 = max(0, bbox[0] - window)
+        y0 = max(0, bbox[1] - window)
+        x1 = min(self.width - 1, bbox[2] + window)
+        y1 = min(self.height - 1, bbox[3] + window)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        values = self.values[y0:y1 + 1, x0:x1 + 1]
+        hits = self.hits[y0:y1 + 1, x0:x1 + 1]
+        valid = (hits >= self.min_hits) & np.isfinite(values)
+        if valid.sum() < 9:
+            return {"pit_cells": 0, "pit_ratio": 0.0, "spike_cells": 0,
+                    "spike_ratio": 0.0, "masked": 0}
+        height, width = values.shape
+        padded = np.pad(np.where(valid, values, np.nan), window,
+                        mode="constant", constant_values=np.nan)
+        offsets = (2 * window + 1) ** 2 - 1
+        stack = np.empty((offsets, height, width), dtype=np.float32)
+        k = 0
+        for dy in range(-window, window + 1):
+            for dx in range(-window, window + 1):
+                if dx == 0 and dy == 0:
+                    continue
+                stack[k] = padded[window + dy:window + dy + height,
+                                  window + dx:window + dx + width]
+                k += 1
+        counts = valid.sum()
+        with np.errstate(all="ignore"):
+            neighbour_median = np.nanmedian(stack, axis=0)
+        diff = values - neighbour_median
+        pits = valid & np.isfinite(diff) & (diff < -pit_depth)
+        spikes = valid & np.isfinite(diff) & (diff > spike_height)
+        mask = pits & (hits <= pit_max_hits)
+        # A single low ghost must not erase a well-supported surface either.
+        mask &= (~np.isnan(neighbour_median))
+        masked = int(mask.sum())
+        if masked:
+            self.hits[y0:y1 + 1, x0:x1 + 1][mask] = 0
+            self.values[y0:y1 + 1, x0:x1 + 1][mask] = np.nan
+        return {"pit_cells": int(pits.sum()),
+                "pit_ratio": float(pits.sum()) / float(counts),
+                "spike_cells": int(spikes.sum()),
+                "spike_ratio": float(spikes.sum()) / float(counts),
+                "masked": masked}
+
+    # -- reporting --------------------------------------------------------
     def stats(self):
-        if self.values.size == 0 or not np.isfinite(self.values).any():
-            return {"min_elevation": None, "max_elevation": None}
-        return {"min_elevation": float(np.nanmin(self.values)),
-                "max_elevation": float(np.nanmax(self.values))}
+        valid = self.valid_mask()
+        confirmed = int((self.hits >= 1).sum())
+        if self.values.size == 0 or not valid.any():
+            return {"min_elevation": None, "max_elevation": None,
+                    "valid_cells": 0, "confirmed_cells": confirmed}
+        values = self.values[valid]
+        return {"min_elevation": float(np.min(values)),
+                "max_elevation": float(np.max(values)),
+                "valid_cells": int(valid.sum()),
+                "confirmed_cells": confirmed}
 
     def to_bytes(self):
-        return np.ascontiguousarray(self.values, dtype="<f4").tobytes()
+        return np.ascontiguousarray(self.publish_slice(
+            0, 0, self.width, self.height), dtype="<f4").tobytes()
+
+
+# ---------------------------------------------------------------------------
+# GeoTIFF export
+# ---------------------------------------------------------------------------
+def _geokey_directory():
+    # GTModelTypeGeoKey=1 (projected), GTRasterTypeGeoKey=1 (PixelIsArea).
+    keys = [1, 1, 0, 2, 1024, 0, 1, 1, 1025, 0, 1, 1]
+    return keys
+
+
+def write_dsm_geotiff(path, grid, nodata=NODATA):
+    """Write the DSM raster as a georeferenced Float32 GeoTIFF.
+
+    Uses ``tifffile`` (pure Python wheel, installed with
+    ``python3 -m pip install --user tifffile``) with explicit GeoTIFF tags
+    instead of a hand-rolled TIFF writer.  The grid is flipped vertically
+    because TIFF row 0 is the northern edge while the SLAM grid row 0 is the
+    southern edge.
+    """
+    import tifffile
+
+    height, width = grid.values.shape
+    if height == 0 or width == 0:
+        return False
+    resolution = grid.resolution
+    raster = grid.publish_slice(0, 0, width, height)[::-1, :]
+    raster = np.where(np.isfinite(raster), raster, np.float32(nodata))
+    raster = np.ascontiguousarray(raster, dtype="<f4")
+
+    x0 = grid.origin_x
+    y0 = grid.origin_y
+    # PixelIsArea: the tiepoint sits on the outer corner of the first pixel,
+    # and TIFF row 0 is the northern edge of the grid.
+    tie_lat = y0 + height * resolution
+    citation = "LOCAL SLAM map frame; X/Y are metres from the map origin".encode(
+        "ascii")
+    nodata_tag = ("%g" % nodata).encode("ascii") + b"\x00"
+    extratags = [
+        (33550, "d", 3, (float(resolution), float(resolution), 0.0), False),
+        (33922, "d", 6, (0.0, 0.0, 0.0, float(x0), float(tie_lat), 0.0),
+         False),
+        (34735, "H", len(_geokey_directory()),
+         tuple(_geokey_directory()), False),
+        # 42113 = GDAL_NODATA (ASCII), 42112 = GDAL_METADATA (citation).
+        (42113, "s", len(nodata_tag), nodata_tag, False),
+        (42112, "s", len(citation), citation, False),
+    ]
+    tifffile.imsave(path, raster, photometric="minisblack",
+                    extratags=extratags)
+    return True
+
+
+def read_dsm_geotiff(path):
+    """Read a DSM GeoTIFF back: (array, pixel_scale, tiepoint, nodata)."""
+    import tifffile
+
+    with tifffile.TiffFile(path) as tif:
+        page = tif.pages[0]
+        array = page.asarray()
+        scale = page.tags.get(33550)
+        tie = page.tags.get(33922)
+        nodata_tag = page.tags.get(42113)
+        scale = tuple(scale.value) if scale else None
+        tie = tuple(tie.value) if tie else None
+        nodata = nodata_tag.value if nodata_tag else None
+        if isinstance(nodata, bytes):
+            nodata = nodata.decode("ascii").strip("\x00").strip()
+        return array, scale, tie, nodata
 
 
 # ---------------------------------------------------------------------------
@@ -370,29 +520,18 @@ class DemGrid(object):
 class DemService(object):
     def __init__(self, args):
         self.args = args
-        self.grid = DemGrid(args.resolution, args.origin_x, args.origin_y)
-        self.classifier = GroundClassifier(
-            pdal_bin=args.pdal if args.pdal else None,
-            cell=args.smrf_cell, slope=args.smrf_slope,
-            threshold=args.smrf_threshold, window=args.smrf_window)
+        self.grid = DemGrid(args.resolution, args.origin_x, args.origin_y,
+                            min_hits=args.min_cell_hits,
+                            max_jump=args.max_jump)
+        self.corridor = TrajectoryCorridor(args.corridor_radius,
+                                          args.corridor_cell)
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.work = threading.Event()
-        self.pending = {}            # tile key -> list of (N,3) arrays
-        self.pending_touched = {}    # tile key -> last ingest time
-        self.pending_points = 0
-        self.processing = []         # queue of (key, points)
-        self.processed_tiles = set()
-        self.ground_points = 0
-        self.batches = 0
-        # diagnostics: distinguish "no ground found" from "never processed"
-        self.points_received = 0
-        self.points_classified = 0
-        self.no_ground_batches = 0
-        self.pdal_failed_batches = 0
-        self.skipped_tiles = 0
-        self.ground_buffer = []      # recent ground points for export
-        self.ground_buffer_points = 0
+        self.buffer = []
+        self.buffer_points = 0
+        self.buffer_since = None
+        self.batch_seq = 0
         self.dirty = None
         self.need_full = True
         self.status = "starting"
@@ -401,6 +540,19 @@ class DemService(object):
         self.last_export = 0.0
         self.last_broadcast = 0.0
         self.broadcast_lock = threading.Lock()
+        # diagnostics
+        self.points_received = 0
+        self.points_corridor = 0
+        self.points_noise_rejected = 0
+        self.points_aggregated = 0
+        self.batches = 0
+        self.pit_cells = 0
+        self.spike_cells = 0
+        self.pit_ratio = 0.0
+        self.spike_ratio = 0.0
+        self.masked_cells = 0
+        self.flush_ms = collections.deque(maxlen=200)
+        self.latency_s = collections.deque(maxlen=200)
 
     # -- backend I/O ------------------------------------------------------
     def _post(self, path, body, content_type):
@@ -416,9 +568,18 @@ class DemService(object):
             self.error = "backend unreachable: %s" % exc
             return None
 
+    @staticmethod
+    def _percentile(series, fraction):
+        if not series:
+            return None
+        ordered = sorted(series)
+        index = min(len(ordered) - 1, int(round(fraction * (len(ordered) - 1))))
+        return ordered[index]
+
     def push_status(self):
         stats = self.grid.stats()
         payload = {
+            "surface": SURFACE,
             "status": self.status,
             "coordinate_mode": "LOCALIZED",
             "resolution": self.grid.resolution,
@@ -427,26 +588,37 @@ class DemService(object):
             "origin": [self.grid.origin_x, self.grid.origin_y],
             "min_elevation": stats["min_elevation"],
             "max_elevation": stats["max_elevation"],
-            "ground_points": self.ground_points,
-            "tiles_completed": len(self.processed_tiles),
+            "dsm_cells": stats["valid_cells"],
+            "seen_cells": stats["confirmed_cells"],
             "batches": self.batches,
-            "pdal_version": self.classifier.version,
-            "error": self.classifier.last_error or self.error,
+            "error": self.error,
             "updated_at": time.time(),
-            # diagnostics (additive; existing keys are unchanged)
+            # diagnostics (additive)
             "points_received": self.points_received,
-            "points_classified": self.points_classified,
-            "ground_ratio": (self.ground_points /
-                             float(self.points_classified)
-                             if self.points_classified else None),
-            "batches_no_ground": self.no_ground_batches,
-            "batches_pdal_failed": self.pdal_failed_batches,
-            "tiles_skipped": self.skipped_tiles,
-            "queue": len(self.processing),
-            "pending_points": self.pending_points,
-            "ground_filter": ("pdal" if self.classifier.pdal
-                              else "numpy-fallback"),
-            "pdal_failures": self.classifier.pdal_failures,
+            "points_corridor": self.points_corridor,
+            "points_noise_rejected": self.points_noise_rejected,
+            "points_aggregated": self.points_aggregated,
+            "corridor_radius_m": self.corridor.radius,
+            "corridor_cells": (
+                len(self.corridor._cells) if self.corridor.enabled else 0),
+            "trajectory_poses": self.corridor.poses,
+            "corridor_active": self.corridor.enabled,
+            "flush_interval_s": self.args.flush_interval,
+            "batch_points": self.args.batch_points,
+            "voxel_size_m": self.args.voxel,
+            "min_neighbours": self.args.min_neighbors,
+            "min_cell_hits": self.grid.min_hits,
+            "aggregation": "median3+2hits",
+            "outliers_rejected": self.grid.outliers,
+            "pit_cells": self.pit_cells,
+            "pit_ratio": self.pit_ratio,
+            "spike_cells": self.spike_cells,
+            "spike_ratio": self.spike_ratio,
+            "pit_masked": self.masked_cells,
+            "buffer_points": self.buffer_points,
+            "flush_ms_last": self.flush_ms[-1] if self.flush_ms else None,
+            "flush_ms_p95": self._percentile(self.flush_ms, 0.95),
+            "publish_latency_p95_s": self._percentile(self.latency_s, 0.95),
         }
         self._post("/internal/dem/status", json.dumps(payload).encode("utf-8"),
                    "application/json")
@@ -467,30 +639,33 @@ class DemService(object):
                 origin_x, origin_y = self.grid.origin_x, self.grid.origin_y
                 resolution = self.grid.resolution
                 width, height = self.grid.width, self.grid.height
-                values = self.grid.values
+                if full:
+                    block = self.grid.publish_slice(0, 0, width, height)
+                elif dirty is None:
+                    return
+                else:
+                    x0, y0, x1, y1 = dirty
+                    x0 = max(0, min(x0, width - 1))
+                    y0 = max(0, min(y0, height - 1))
+                    x1 = max(x0, min(x1, width - 1))
+                    y1 = max(y0, min(y1, height - 1))
+                    block = self.grid.publish_slice(x0, y0, x1 - x0 + 1,
+                                                    y1 - y0 + 1)
             if full:
                 body = protocol.dem_patch(
                     origin_x, origin_y, resolution, width, height,
                     0, 0, width, height, NODATA,
-                    np.ascontiguousarray(values, dtype="<f4").tobytes(),
+                    np.ascontiguousarray(block, dtype="<f4").tobytes(),
                     full=True)
                 code = self._post("/internal/dem/patch", body,
                                   "application/octet-stream")
                 if code != 200:
                     self.need_full = True
                 return
-            if dirty is None:
-                return
-            x0, y0, x1, y1 = dirty
-            x0 = max(0, min(x0, width - 1))
-            y0 = max(0, min(y0, height - 1))
-            x1 = max(x0, min(x1, width - 1))
-            y1 = max(y0, min(y1, height - 1))
-            patch = np.ascontiguousarray(
-                values[y0:y1 + 1, x0:x1 + 1], dtype="<f4")
             body = protocol.dem_patch(
                 origin_x, origin_y, resolution, width, height,
-                x0, y0, x1 - x0 + 1, y1 - y0 + 1, NODATA, patch.tobytes())
+                x0, y0, x1 - x0 + 1, y1 - y0 + 1, NODATA,
+                np.ascontiguousarray(block, dtype="<f4").tobytes())
             code = self._post("/internal/dem/patch", body,
                               "application/octet-stream")
             if code != 200:
@@ -530,6 +705,19 @@ class DemService(object):
         if msg_type == protocol.MAP_RESET:
             self.reset()
             return
+        if msg_type == protocol.MAP_POSE:
+            pose = protocol.parse_pose(payload)
+            if pose:
+                self.corridor.add(np.asarray([[pose[1], pose[2], pose[3]]]))
+            return
+        if msg_type == protocol.MAP_TRAJECTORY:
+            parsed = protocol.parse_trajectory(payload)
+            if parsed is None:
+                return
+            _start, count, body = parsed
+            xyz = np.frombuffer(body, dtype="<f8").reshape(count, 3)
+            self.corridor.add(xyz)
+            return
         if msg_type != protocol.MAP_TILE_ADD:
             return
         parsed = protocol.parse_tile(payload)
@@ -540,180 +728,139 @@ class DemService(object):
         points = points[np.isfinite(points).all(axis=1)]
         if points.shape[0] == 0:
             return
+        self.ingest(points, receive_time=time.time())
+
+    def ingest(self, points, receive_time=None):
+        """Append a tile to the batch buffer; flush at the point threshold."""
+        if receive_time is None:
+            receive_time = time.time()
         with self.lock:
             self.points_received += int(points.shape[0])
-        self.ingest(points)
-
-    def ingest(self, points):
-        """Accumulate points per spatial tile, queue full tiles for processing."""
-        tile = self.args.tile_size
-        keys = np.floor(points[:, :2] / tile).astype(np.int64)
-        with self.lock:
-            for key in np.unique(keys, axis=0):
-                mask = (keys[:, 0] == key[0]) & (keys[:, 1] == key[1])
-                bucket_key = (int(key[0]), int(key[1]))
-                self.pending.setdefault(bucket_key, []).append(points[mask])
-                self.pending_touched[bucket_key] = time.time()
-                self.pending_points += int(mask.sum())
-            self._trim_pending()
-            ready = []
-            for bucket_key, chunks in list(self.pending.items()):
-                total = sum(c.shape[0] for c in chunks)
-                if total >= self.args.batch_points:
-                    ready.append((bucket_key, np.vstack(chunks)))
-                    del self.pending[bucket_key]
-                    self.pending_points -= total
-            self.processing.extend(ready)
-        if ready:
+            self.buffer.append(points)
+            self.buffer_points += int(points.shape[0])
+            if self.buffer_since is None:
+                self.buffer_since = receive_time
+            full = self.buffer_points >= self.args.batch_points
+        if full:
             self.work.set()
 
-    def flush_idle(self, min_points=1500, idle_s=8.0):
-        """Process tiles that stopped growing, so no area waits for a batch."""
-        now = time.time()
-        ready = []
+    def take_batch(self, force=False):
+        """Move the buffer into a batch, honouring the point/time thresholds."""
         with self.lock:
-            for key, chunks in list(self.pending.items()):
-                touched = self.pending_touched.get(key, 0.0)
-                total = sum(c.shape[0] for c in chunks)
-                if total < min_points or now - touched < idle_s:
-                    continue
-                if self.processing and self.processing[-1][0] == key:
-                    continue
-                ready.append((key, np.vstack(chunks)))
-                del self.pending[key]
-                self.pending_touched.pop(key, None)
-                self.pending_points -= total
-            self.processing.extend(ready)
-        if ready:
-            self.work.set()
-
-    def _trim_pending(self):
-        """Bound memory when the DEM cannot keep up with the sensor."""
-        limit = self.args.max_pending_points
-        while self.pending_points > limit and self.pending:
-            key = next(iter(self.pending))
-            self.pending_points -= sum(c.shape[0] for c in self.pending[key])
-            del self.pending[key]
-            self.pending_touched.pop(key, None)
+            if self.buffer_points == 0:
+                return None
+            if not force and self.buffer_points < self.args.batch_points:
+                return None
+            points = (self.buffer[0] if len(self.buffer) == 1
+                      else np.vstack(self.buffer))
+            self.buffer = []
+            self.buffer_points = 0
+            since = self.buffer_since
+            self.buffer_since = None
+            self.batch_seq += 1
+            self.batches += 1
+            batch_id = self.batch_seq
+        return points, since, batch_id
 
     # -- processing -------------------------------------------------------
     def worker_loop(self):
         while not self.stop.is_set():
-            if not self.work.wait(1.0):
-                continue
-            self.work.clear()
-            while not self.stop.is_set():
-                with self.lock:
-                    if not self.processing:
-                        # Nothing queued: report what the finished batches
-                        # achieved instead of staying on "processing" forever.
-                        if self.status == "processing":
-                            self.status = self._settled_status()
-                        break
-                    key, points = self.processing.pop(0)
-                try:
-                    self.process_tile(key, points)
-                except Exception as exc:  # noqa: BLE001 - keep the service up
-                    self.error = "tile %s failed: %s" % (key, exc)
-                    self.status = "error"
-
-    def _settled_status(self):
-        """Status once the queue is empty (never invent a "ready" grid)."""
-        if self.ground_points > 0:
-            return "ready"
-        if self.batches > 0:
-            return "no_ground"
-        return "idle"
-
-    def _halo_points(self, key):
-        """Points of the 3x3 neighbourhood that are still pending.
-
-        This is *context* for the classifier only.  The tile's own queued batch
-        is not in ``pending`` any more (it was popped when it was queued), so a
-        result here must never stand in for the batch.
-        """
-        tile = self.args.tile_size
-        with self.lock:
-            chunks = []
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    neighbour = (key[0] + dx, key[1] + dy)
-                    for chunk in self.pending.get(neighbour, []):
-                        chunks.append(chunk)
-        if not chunks:
-            return None
-        halo = np.vstack(chunks)
-        cap = self.args.max_halo_points
-        if halo.shape[0] > cap:
-            halo = halo[::int(math.ceil(halo.shape[0] / float(cap)))]
-        return halo
-
-    def process_tile(self, key, points):
-        """Classify a tile's own batch together with its neighbourhood halo.
-
-        The queued batch is ALWAYS included: neighbouring pending points are
-        collected separately and appended as context, they never replace it.
-        """
-        self.status = "processing"
-        halo = self._halo_points(key)
-        halo_count = 0
-        if halo is not None and halo.shape[0]:
-            combined = np.vstack([points, halo])
-            halo_count = int(halo.shape[0])
-        else:
-            combined = points
-        if combined.shape[0] < 30:
-            self.skipped_tiles += 1
-            return
-        failures_before = self.classifier.pdal_failures
-        mask = self.classifier.classify(combined)
-        self.points_classified += int(combined.shape[0])
-        ground = combined[mask]
-        tile = self.args.tile_size
-        centre = ((np.floor(ground[:, 0] / tile).astype(np.int64) == key[0]) &
-                  (np.floor(ground[:, 1] / tile).astype(np.int64) == key[1]))
-        ground = ground[centre]
-        self.batches += 1
-        self.processed_tiles.add(key)
-        print("[dem] tile %s: %d batch + %d halo = %d pts -> %d ground (%.1f%%)"
-              % (key, points.shape[0], halo_count, combined.shape[0],
-                 ground.shape[0],
-                 100.0 * ground.shape[0] / combined.shape[0]))
-        if ground.shape[0]:
-            self.ground_points += ground.shape[0]
-            self.ground_buffer.append(ground)
-            self.ground_buffer_points += ground.shape[0]
-            self._trim_ground_buffer()
+            fired = self.work.wait(0.2)
+            if fired:
+                self.work.clear()
             with self.lock:
-                bbox = self.grid.update(ground)
-                if bbox is None or self.grid.extent_changed:
-                    self.need_full = True
-                    self.dirty = None
-                    self.status = "ready"
-                else:
-                    if self.dirty is None:
-                        self.dirty = bbox
-                    else:
-                        self.dirty = (min(self.dirty[0], bbox[0]),
-                                      min(self.dirty[1], bbox[1]),
-                                      max(self.dirty[2], bbox[2]),
-                                      max(self.dirty[3], bbox[3]))
-                    if self.status != "error":
-                        self.status = "ready"
+                due = (self.buffer_points > 0 and
+                       self.buffer_since is not None and
+                       time.time() - self.buffer_since >=
+                       self.args.flush_interval)
+            if not fired and not due:
+                continue
+            try:
+                self.flush(force=not fired)
+            except Exception as exc:  # noqa: BLE001 - keep the service up
+                self.error = "flush failed: %s" % exc
+                self.status = "error"
+
+    def flush(self, force=False):
+        """Run one batch through the DSM stages and publish the result."""
+        batch = self.take_batch(force=force)
+        if batch is None:
+            return
+        points, since, batch_id = batch
+        started = time.time()
+        self.status = "processing"
+        total = int(points.shape[0])
+
+        # Stage 1: corridor
+        if self.corridor.enabled:
+            inside = self.corridor.contains(points[:, 0], points[:, 1])
+            points = points[inside]
+            self.points_corridor += int(points.shape[0])
         else:
-            self.no_ground_batches += 1
-        if self.classifier.pdal_failures > failures_before:
-            self.pdal_failed_batches += 1
-            self.status = "pdal_failure"
+            self.points_corridor += total
+        if points.shape[0] == 0:
+            self._finish_batch(started, since)
+            return
+
+        # Stage 2: voxel neighbourhood noise filter
+        keep = voxel_neighbour_mask(points, self.args.voxel,
+                                    self.args.min_neighbors)
+        self.points_noise_rejected += int((~keep).sum())
+        points = points[keep]
+        if points.shape[0] == 0:
+            self._finish_batch(started, since)
+            return
+
+        # Stage 3: robust elevation per cell (3rd highest in this batch)
+        cx, cy, cz = robust_cell_elevation(
+            points, self.grid.resolution, self.grid.origin_x,
+            self.grid.origin_y, rank=self.args.cell_rank)
+        if cx.shape[0] == 0:
+            self._finish_batch(started, since)
+            return
+        self.points_aggregated += int(points.shape[0])
+
+        # Stage 4: incremental aggregation
+        with self.lock:
+            bbox = self.grid.aggregate(cx, cy, cz, batch_id)
+            if bbox is None or self.grid.extent_changed:
+                self.need_full = True
+                self.dirty = None
+            elif self.dirty is None:
+                self.dirty = bbox
+            else:
+                self.dirty = (min(self.dirty[0], bbox[0]),
+                              min(self.dirty[1], bbox[1]),
+                              max(self.dirty[2], bbox[2]),
+                              max(self.dirty[3], bbox[3]))
+            # Stage 5: pit / spike diagnostics on the touched window
+            report = self.grid.pit_spike_report(
+                bbox, pit_depth=self.args.pit_depth,
+                spike_height=self.args.spike_height,
+                pit_max_hits=self.args.pit_max_hits)
+        if report:
+            self.pit_cells = report["pit_cells"]
+            self.pit_ratio = report["pit_ratio"]
+            self.spike_cells = report["spike_cells"]
+            self.spike_ratio = report["spike_ratio"]
+            self.masked_cells += report["masked"]
+            if report["masked"] and self.dirty is not None:
+                with self.lock:
+                    pad = 3
+                    self.dirty = (max(0, self.dirty[0] - pad),
+                                  max(0, self.dirty[1] - pad),
+                                  self.dirty[2] + pad, self.dirty[3] + pad)
+        if self.status != "error":
+            self.status = "ready"
+        self._finish_batch(started, since)
+
+    def _finish_batch(self, started, since):
+        now = time.time()
+        self.flush_ms.append((now - started) * 1000.0)
+        if since is not None:
+            self.latency_s.append(now - since)
         self.broadcast()
         self._maybe_export()
-
-    def _trim_ground_buffer(self):
-        limit = self.args.max_ground_points
-        while (self.ground_buffer_points > limit and
-               len(self.ground_buffer) > 1):
-            removed = self.ground_buffer.pop(0)
-            self.ground_buffer_points -= removed.shape[0]
 
     # -- exports ----------------------------------------------------------
     def _maybe_export(self):
@@ -725,84 +872,85 @@ class DemService(object):
         self.last_export = now
         self.write_exports()
 
-    def _ground_points(self):
-        if not self.ground_buffer:
-            return None
-        return np.vstack(self.ground_buffer)
-
     def write_exports(self):
-        """Write GeoTIFF, ground PCD and metadata (best effort, never raises)."""
+        """Write the DSM GeoTIFF and metadata (best effort, never raises)."""
         outdir = self.args.out_dir
         try:
             if not os.path.isdir(outdir):
                 os.makedirs(outdir)
         except OSError:
             return
-        ground = self._ground_points()
         stats = self.grid.stats()
-        meta = {
-            "coordinate_mode": "LOCALIZED",
-            "crs": None,
-            "origin_local": [self.grid.origin_x, self.grid.origin_y],
-            "resolution_m": self.grid.resolution,
-            "width": self.grid.width,
-            "height": self.grid.height,
-            "nodata": NODATA,
-            "min_elevation_m": stats["min_elevation"],
-            "max_elevation_m": stats["max_elevation"],
-            "ground_points": self.ground_points,
-            "tiles_completed": len(self.processed_tiles),
-            "batches": self.batches,
-            "batches_no_ground": self.no_ground_batches,
-            "batches_pdal_failed": self.pdal_failed_batches,
-            "tiles_skipped": self.skipped_tiles,
-            "points_received": self.points_received,
-            "points_classified": self.points_classified,
-            "status": self.status,
-            "has_grid": bool(self.grid.width and self.ground_points),
-            "ground_classifier": self.classifier.version,
-            "updated_at": time.time(),
-            "note": ("Local SLAM map frame; X/Y are relative metres from the "
-                     "first map origin. No geographic CRS is assigned."),
-        }
+        with self.lock:
+            meta = {
+                "surface": SURFACE,
+                "coordinate_mode": "LOCALIZED",
+                "crs": None,
+                "origin_local": [self.grid.origin_x, self.grid.origin_y],
+                "resolution_m": self.grid.resolution,
+                "width": self.grid.width,
+                "height": self.grid.height,
+                "nodata": NODATA,
+                "min_elevation_m": stats["min_elevation"],
+                "max_elevation_m": stats["max_elevation"],
+                "dsm_cells": stats["valid_cells"],
+                "min_cell_hits": self.grid.min_hits,
+                "batches": self.batches,
+                "points_received": self.points_received,
+                "points_corridor": self.points_corridor,
+                "points_noise_rejected": self.points_noise_rejected,
+                "points_aggregated": self.points_aggregated,
+                "corridor_radius_m": self.corridor.radius,
+                "trajectory_poses": self.corridor.poses,
+                "pit_ratio": self.pit_ratio,
+                "spike_ratio": self.spike_ratio,
+                "status": self.status,
+                "has_grid": bool(self.grid.width and stats["valid_cells"]),
+                "aggregation": "median3+2hits",
+                "updated_at": time.time(),
+                "note": ("Local SLAM map frame; X/Y are relative metres from "
+                         "the first map origin. No geographic CRS is assigned."),
+            }
+            empty = self.grid.width == 0
+            raster_path = os.path.join(outdir, "current.tif")
+            grid = self.grid
         try:
             with open(os.path.join(outdir, "dem_meta.json"), "w") as handle:
                 json.dump(meta, handle, indent=2)
         except OSError:
             pass
-        if ground is None:
+        if empty:
             return
         try:
-            _write_pcd(os.path.join(outdir, "ground_points.pcd"), ground)
-        except (OSError, IOError):
-            pass
-        if self.classifier.pdal:
-            try:
-                _write_geotiff(self.classifier, ground,
-                               os.path.join(outdir, "current.tif"),
-                               self.args.resolution, 120)
-            except Exception as exc:  # noqa: BLE001
-                self.classifier.last_error = "geotiff export: %s" % exc
+            with self.lock:
+                write_dsm_geotiff(raster_path, grid)
+            meta["geotiff"] = raster_path
+        except Exception as exc:  # noqa: BLE001
+            self.error = "geotiff export: %s" % exc
 
     # -- lifecycle --------------------------------------------------------
     def reset(self):
         with self.lock:
             self.grid = DemGrid(self.args.resolution, self.args.origin_x,
-                                self.args.origin_y)
-            self.pending = {}
-            self.pending_touched = {}
-            self.pending_points = 0
-            self.processing = []
-            self.processed_tiles = set()
-            self.ground_points = 0
+                                self.args.origin_y,
+                                min_hits=self.args.min_cell_hits,
+                                max_jump=self.args.max_jump)
+            self.corridor.reset()
+            self.buffer = []
+            self.buffer_points = 0
+            self.buffer_since = None
             self.batches = 0
             self.points_received = 0
-            self.points_classified = 0
-            self.no_ground_batches = 0
-            self.pdal_failed_batches = 0
-            self.skipped_tiles = 0
-            self.ground_buffer = []
-            self.ground_buffer_points = 0
+            self.points_corridor = 0
+            self.points_noise_rejected = 0
+            self.points_aggregated = 0
+            self.pit_cells = 0
+            self.spike_cells = 0
+            self.pit_ratio = 0.0
+            self.spike_ratio = 0.0
+            self.masked_cells = 0
+            self.flush_ms.clear()
+            self.latency_s.clear()
             self.dirty = None
             self.need_full = True
             self.status = "idle"
@@ -811,21 +959,23 @@ class DemService(object):
 
     def run(self):
         threads = [
-            threading.Thread(target=self.stream_loop, name="dem-stream"),
-            threading.Thread(target=self.worker_loop, name="dem-worker"),
-            threading.Thread(target=self.status_loop, name="dem-status"),
+            threading.Thread(target=self.stream_loop, name="dsm-stream"),
+            threading.Thread(target=self.worker_loop, name="dsm-worker"),
+            threading.Thread(target=self.status_loop, name="dsm-status"),
         ]
         for thread in threads:
             thread.daemon = True
             thread.start()
-        print("[dem] backend      : %s" % self.args.backend)
-        print("[dem] resolution   : %.2f m" % self.args.resolution)
-        print("[dem] tile/batch   : %.1f m / %d points"
-              % (self.args.tile_size, self.args.batch_points))
-        print("[dem] ground filter: %s" % self.classifier.version)
-        if self.classifier.last_error:
-            print("[dem] note         : %s" % self.classifier.last_error)
-        print("[dem] output dir   : %s" % self.args.out_dir)
+        print("[dsm] backend      : %s" % self.args.backend)
+        print("[dsm] surface      : DSM only (no DTM / no ground classification)")
+        print("[dsm] resolution   : %.2f m" % self.args.resolution)
+        print("[dsm] flush        : %d points or %.1f s"
+              % (self.args.batch_points, self.args.flush_interval))
+        print("[dsm] corridor     : %.1f m (%.1f m grid)"
+              % (self.args.corridor_radius, self.args.corridor_cell))
+        print("[dsm] noise filter : %.2f m voxel, %d occupied neighbours"
+              % (self.args.voxel, self.args.min_neighbors))
+        print("[dsm] output dir   : %s" % self.args.out_dir)
         try:
             while not self.stop.is_set():
                 self.stop.wait(1.0)
@@ -835,7 +985,6 @@ class DemService(object):
     def status_loop(self):
         while not self.stop.is_set():
             try:
-                self.flush_idle()
                 self.push_status()
                 self.broadcast()
             except Exception as exc:  # noqa: BLE001 - keep reporting
@@ -843,74 +992,43 @@ class DemService(object):
             self.stop.wait(2.0)
 
 
-def _write_pcd(path, points):
-    count = points.shape[0]
-    with open(path, "w") as handle:
-        handle.write(
-            "# .PCD v0.7 - DEM ground points (local coordinates)\n"
-            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n"
-            "WIDTH %d\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS %d\n"
-            "DATA ascii\n" % (count, count))
-        _write_points_text(handle, points, "%.3f")
-
-
-def _write_geotiff(classifier, ground, path, resolution, timeout):
-    tempdir = tempfile.mkdtemp(prefix="lidar_dem_tif_")
-    src = os.path.join(tempdir, "ground.ply")
-    pipeline_path = os.path.join(tempdir, "pipeline.json")
-    try:
-        _write_ply(src, ground)
-        pipeline = {
-            "pipeline": [
-                {"type": "readers.ply", "filename": src},
-                {"type": "writers.gdal", "filename": path,
-                 "resolution": resolution, "output_type": "min",
-                 "nodata": NODATA, "gdaldriver": "GTiff"},
-            ]
-        }
-        with open(pipeline_path, "w") as handle:
-            json.dump(pipeline, handle)
-        subprocess.check_output(
-            [classifier.pdal, "pipeline", pipeline_path],
-            stderr=subprocess.STDOUT, env=pdal_env(classifier.pdal),
-            timeout=timeout)
-    finally:
-        for path_name in (src, pipeline_path):
-            try:
-                os.unlink(path_name)
-            except OSError:
-                pass
-        try:
-            os.rmdir(tempdir)
-        except OSError:
-            pass
-
-
 def main():
-    parser = argparse.ArgumentParser(description="Incremental DEM service")
+    parser = argparse.ArgumentParser(description="Incremental DSM service")
     parser.add_argument("--backend", default=os.environ.get(
         "LIDAR_DEM_BACKEND", "http://127.0.0.1:5000"))
     parser.add_argument("--resolution", type=float, default=0.5,
-                        help="DEM cell size in metres (default 0.5)")
+                        help="DSM cell size in metres (default 0.5)")
     parser.add_argument("--origin-x", type=float, default=0.0)
     parser.add_argument("--origin-y", type=float, default=0.0)
-    parser.add_argument("--tile-size", type=float, default=20.0,
-                        help="spatial accumulation tile (metres)")
-    parser.add_argument("--batch-points", type=int, default=12000,
-                        help="points per tile before processing")
-    parser.add_argument("--max-pending-points", type=int, default=3000000)
-    parser.add_argument("--max-halo-points", type=int, default=200000)
-    parser.add_argument("--max-ground-points", type=int, default=1500000)
+    parser.add_argument("--flush-interval", type=float, default=2.0,
+                        help="seconds before buffered points are processed")
+    parser.add_argument("--batch-points", type=int, default=20000,
+                        help="points before buffered points are processed")
+    parser.add_argument("--corridor-radius", type=float, default=30.0,
+                        help="trajectory corridor radius in metres (0 = off)")
+    parser.add_argument("--corridor-cell", type=float, default=5.0,
+                        help="corridor lookup grid (metres)")
+    parser.add_argument("--voxel", type=float, default=0.3,
+                        help="noise-filter voxel size (metres)")
+    parser.add_argument("--min-neighbors", type=int, default=3,
+                        help="occupied 3x3x3 voxels required to keep a point")
+    parser.add_argument("--cell-rank", type=int, default=3,
+                        help="per-batch per-cell elevation rank (3rd highest)")
+    parser.add_argument("--min-cell-hits", type=int, default=2,
+                        help="independent batches required before a cell is "
+                             "published")
+    parser.add_argument("--max-jump", type=float, default=3.0,
+                        help="reject a batch value this far from the running "
+                             "estimate once the cell is confirmed (metres)")
+    parser.add_argument("--pit-depth", type=float, default=1.0)
+    parser.add_argument("--spike-height", type=float, default=2.0)
+    parser.add_argument("--pit-max-hits", type=int, default=2,
+                        help="mask pits only in cells with at most this many "
+                             "contributions")
     parser.add_argument("--export-interval", type=float, default=20.0,
-                        help="seconds between GeoTIFF/PCD exports (0 = off)")
+                        help="seconds between GeoTIFF exports (0 = off)")
     parser.add_argument("--out-dir", default=os.environ.get(
         "LIDAR_DEM_DIR", "/tmp/lidar_dem"))
-    parser.add_argument("--pdal", default=os.environ.get("LIDAR_PDAL_BIN", ""),
-                        help="path to pdal (default: PATH or vendor/pdal)")
-    parser.add_argument("--smrf-cell", type=float, default=1.0)
-    parser.add_argument("--smrf-slope", type=float, default=0.15)
-    parser.add_argument("--smrf-threshold", type=float, default=0.3)
-    parser.add_argument("--smrf-window", type=float, default=18.0)
     args = parser.parse_args()
     service = DemService(args)
     service.run()

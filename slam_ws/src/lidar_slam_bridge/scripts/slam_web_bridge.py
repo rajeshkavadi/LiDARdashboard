@@ -49,6 +49,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__),
                                     "..", "..", "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "webapp"))
 import protocol  # noqa: E402
+import slam_voxel  # noqa: E402
 
 HELLO_MAGIC = b"LVS1"
 
@@ -380,58 +381,20 @@ class SlamWebBridge(object):
         self._tile_cloud(xs, ys, zs, intensity, count)
 
     def _tile_cloud(self, xs, ys, zs, intensity, count):
-        pending = {}  # (tx,ty,tz) -> list of floats
-        voxel = self.voxel_size
-        tile_size = self.tile_size
+        """Voxel-deduplicate one scan and enqueue the new points per tile.
+
+        The per-point Python loop moved into ``slam_voxel`` (vectorised index
+        maths + one set-membership test per unique voxel), which is the only
+        part of this exporter that used to scale badly with cloud size.
+        """
         limit = 1048575  # 21 bits per axis
-
         with self.lock:
-            for i in xrange(count):
-                x = float(xs[i])
-                y = float(ys[i])
-                z = float(zs[i])
-                if not (x == x and y == y and z == z):
-                    continue
-                ix = int(math.floor(x / voxel))
-                iy = int(math.floor(y / voxel))
-                iz = int(math.floor(z / voxel))
-                if (abs(ix) > limit or abs(iy) > limit or abs(iz) > limit):
-                    self.dropped += 1
-                    continue
-                key3 = (int(math.floor(x / tile_size)),
-                        int(math.floor(y / tile_size)),
-                        int(math.floor(z / tile_size)))
-                bucket = self.tiles.get(key3)
-                if bucket is None:
-                    if len(self.tiles) >= self.max_tiles:
-                        self.dropped += 1
-                        continue
-                    bucket = set()
-                    self.tiles[key3] = bucket
-                    pending[key3] = []
-                elif key3 not in pending:
-                    pending[key3] = []
-                if self.voxel_count >= self.max_voxels:
-                    self.dropped += 1
-                    continue
-                voxel_key = (((ix & 0x1FFFFF) << 42) |
-                             ((iy & 0x1FFFFF) << 21) |
-                             (iz & 0x1FFFFF))
-                if voxel_key in bucket:
-                    continue
-                bucket.add(voxel_key)
-                self.voxel_count += 1
-                value = float(intensity[i])
-                if value < 0:
-                    value = 0.0
-                elif value > 255:
-                    value = 255.0
-                pending[key3].extend((x, y, z, value))
-
-        for key3, values in pending.items():
-            if not values:
-                continue
-            packed = np.asarray(values, dtype="<f4").tobytes()
+            result = slam_voxel.pack_new_voxels(
+                xs, ys, zs, intensity, self.voxel_size, self.tile_size,
+                limit, self.max_tiles, self.max_voxels, self.tiles)
+            self.voxel_count += result.new_voxels
+            self.dropped += result.dropped
+        for key3, packed in result.tiles:
             self._enqueue(protocol.map_tile(
                 key3[0], key3[1], key3[2], packed))
 

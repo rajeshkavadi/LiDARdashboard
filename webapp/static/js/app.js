@@ -406,7 +406,7 @@
     $('kv-map-dropped').textContent = fmtInt(map.dropped_points);
     $('kv-map-cap').textContent = fmtInt(map.max_points) + ' pts';
 
-    // --- DEM ---
+    // --- DSM ---
     var demStatus = (dem.status || 'idle').toLowerCase();
     var demLive = demStatus === 'processing' || demStatus === 'idle';
     setBadge($('badge-dem'), dem.has_grid ? demStatus.toUpperCase() : 'NO DATA',
@@ -414,8 +414,8 @@
     setMetric($('metric-dem'), dem.has_grid ? demStatus : 'Idle',
       demStatus === 'error' ? 'bad' : (dem.has_grid ? 'ok' : 'warn'));
     $('kv-dem-res').textContent = dem.resolution ? dem.resolution.toFixed(2) + ' m' : '—';
-    $('kv-dem-ground').textContent = fmtInt(dem.ground_points);
-    $('kv-dem-tiles').textContent = fmtInt(dem.tiles_completed);
+    $('kv-dem-ground').textContent = fmtInt(dem.dsm_cells);
+    $('kv-dem-tiles').textContent = fmtInt(dem.batches);
     $('kv-dem-range').textContent =
       (dem.min_elevation !== null && dem.min_elevation !== undefined &&
        dem.max_elevation !== null && dem.max_elevation !== undefined) ?
@@ -473,11 +473,11 @@
     $('dem-resolution').textContent = dem.resolution ? dem.resolution.toFixed(2) + ' m' : '—';
     $('dem-min').textContent = fmtMetres(dem.min_elevation);
     $('dem-max').textContent = fmtMetres(dem.max_elevation);
-    $('dem-ground').textContent = fmtInt(dem.ground_points);
-    $('dem-tiles').textContent = fmtInt(dem.tiles_completed);
+    $('dem-ground').textContent = fmtInt(dem.dsm_cells);
+    $('dem-tiles').textContent = fmtInt(dem.batches);
     $('dem-mode').textContent = dem.coordinate_mode || 'LOCALIZED';
-    $('dem-hud-ground').textContent = fmtInt(dem.ground_points);
-    $('dem-hud-tiles').textContent = fmtInt(dem.tiles_completed);
+    $('dem-hud-ground').textContent = fmtInt(dem.dsm_cells);
+    $('dem-hud-tiles').textContent = fmtInt(dem.batches);
     $('dem-hud-res').textContent = dem.resolution ? dem.resolution.toFixed(2) + ' m' : '—';
     $('dem-hud-status').textContent = status;
     var dot = $('dem-dot');
@@ -496,13 +496,13 @@
     var text = $('dem-overlay-text');
     var hint = $('dem-overlay-hint');
     if (status === 'ERROR') {
-      text.textContent = 'DEM processing error';
-      hint.textContent = dem.error || 'Check the DEM service log.';
+      text.textContent = 'DSM processing error';
+      hint.textContent = dem.error || 'Check the DSM service log.';
     } else if (state.demConnected) {
-      text.textContent = 'Waiting for ground-classified tiles…';
-      hint.textContent = 'FAST-LIO2 must be mapping; PDAL processes batches asynchronously.';
+      text.textContent = 'Waiting for DSM surface cells…';
+      hint.textContent = 'FAST-LIO2 must be mapping; the DSM needs two batches per cell.';
     } else {
-      text.textContent = 'Waiting for the DEM service…';
+      text.textContent = 'Waiting for the DSM service…';
       hint.textContent = 'Start scripts/start_dem.sh after FAST-LIO2 is mapping.';
     }
   }

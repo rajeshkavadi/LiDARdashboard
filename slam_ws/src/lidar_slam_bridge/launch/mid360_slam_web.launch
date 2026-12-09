@@ -13,7 +13,9 @@
   <arg name="input_topic" default="/livox/lidar" />
   <arg name="custom_topic" default="/livox/lidar_custom" />
   <arg name="custom_msg_pkg" default="livox_ros_driver" />
-  <arg name="loop_closure" default="true" />
+  <!-- Off by default: the pose-graph correction rebuilds the whole map and
+       resets the DSM. Enable explicitly with loop_closure:=true. -->
+  <arg name="loop_closure" default="false" />
   <arg name="lc_keyframe_distance" default="0.8" />
   <arg name="lc_keyframe_angle" default="0.35" />
   <arg name="lc_search_radius" default="4.0" />

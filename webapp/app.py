@@ -261,17 +261,6 @@ def api_dem_export_tif():
                      download_name="dem_local.tif")
 
 
-@app.route("/api/dem/export/ground.pcd")
-def api_dem_export_ground():
-    path = os.path.join(DEM_DIR, "ground_points.pcd")
-    if not os.path.isfile(path):
-        return jsonify({"error": "ground-point export not generated yet",
-                        "path": path}), 404
-    return send_file(path, mimetype="application/octet-stream",
-                     as_attachment=True,
-                     download_name="dem_ground_points.pcd")
-
-
 @app.route("/api/dem/export.json")
 def api_dem_export_json():
     path = os.path.join(DEM_DIR, "dem_meta.json")

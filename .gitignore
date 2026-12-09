@@ -1,2 +1,6 @@
 *.bag
 *.bag
+
+# Python bytecode / caches
+*.pyc
+__pycache__/

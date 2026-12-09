@@ -1380,3 +1380,217 @@ Nano loop correction takes seconds; the far-field cluster is ghost/multipath.
 in-memory `DemGrid` statistics (only TIF + meta preserved); exact reproduction
 of the 47-tile offline run beyond tile 16; any absolute DEM accuracy (no
 survey/GNSS); a real second-machine/Jetson test.
+
+---
+
+# 14. 2026-12-09 — DSM-only pipeline + SLAM performance implementation report
+
+Implementation of the DSM migration and the converter/exporter optimisation.
+No commit or push was made. Laptop/Nano parity and hardware setup were not
+touched.
+
+## A. Changes implemented
+
+| File | Change | Why |
+| --- | --- | --- |
+| `webapp/dem_service.py` | Rewritten around a DSM-only pipeline: `TrajectoryCorridor`, `voxel_neighbour_mask`, `robust_cell_elevation`, robust incremental `DemGrid`, 5x5 pit/spike diagnostics, tifffile GeoTIFF. Removed `GroundClassifier`, PDAL/SMRF, `_match_ground`, halo, `pdal_failures`, `ground_points.pcd`. | DTM dropped; DSM must not depend on ground classification. |
+| `webapp/dem_hub.py` | DSM status fields (`surface`, `dsm_cells`, `seen_cells`, diagnostics); ground-only fields removed. | Match the new service payload. |
+| `webapp/app.py` | Removed `/api/dem/export/ground.pcd`. | No ground-point product any more. |
+| `webapp/static/js/dem_view.js` | DSM labels; nodata sentinel → NaN (no geometry); skip quads whose corner elevation difference exceeds `maxStep` (default 1.5 m, `options.maxStep`). | No-data must not render as surface; no stretched ghost triangles. |
+| `webapp/static/js/app.js`, `webapp/templates/index.html` | DEM→DSM labels, DSM counters, Ground PCD link removed. | UI consistency. |
+| `scripts/start_dem.sh` | Header documents DSM/NumPy, no PDAL. | Stale docs. |
+| `scripts/start_slam.sh` | `LOOP_CLOSURE` default `0`. | Loop correction rebuilds the map and resets the DSM; opt-in. |
+| `slam_ws/src/lidar_slam_bridge/launch/mid360_slam_web.launch` | `loop_closure` default `false`. | Same. |
+| `slam_ws/src/FAST_LIO/CMakeLists.txt` (submodule) | Respect an explicit `CMAKE_BUILD_TYPE`; default `Release` (upstream hardcoded `Debug`, so `-DCMAKE_BUILD_TYPE=Release` was ignored). | Correct build configuration. |
+| `slam_ws/src/lidar_slam_bridge/scripts/livox_pc2_to_custom.py` | Vectorised field preparation (`.tolist()` arrays, numpy clip/trunc), one `CustomPoint` per point. Layout/timing/ordering unchanged. | 93 ms/scan conversion cost. |
+| `slam_ws/src/lidar_slam_bridge/scripts/slam_voxel.py` (new) | Vectorised voxel packing/dedup: floor, packed 21-bit keys, `lexsort`, unique tile/voxel boundaries, one set test per unique voxel. | Per-point `xrange` loop in the exporter. |
+| `slam_ws/src/lidar_slam_bridge/scripts/slam_web_bridge.py` | Calls `slam_voxel.pack_new_voxels`; same voxel/tile size, caps, drop accounting, LVM1 payload. | Use the vectorised path. |
+| `tests/test_dsm.py` (new) | 20 DSM tests (see D). | Replace the obsolete DTM halo test. |
+| `tests/test_dem_halo.py` | Deleted. | Tested removed DTM behaviour. |
+| `tests/synthetic_feed.py` | DSM status fields. | Keep the synthetic feed consistent. |
+| `.gitignore` | `*.pyc`, `__pycache__/`. | Requested. |
+
+Bugs found and fixed while testing the new code:
+
+- `DemGrid.aggregate` set `previous = old estimate`, so the "median of three"
+  was frozen at the first contribution. It now stores the last accepted
+  contribution, making the estimate a real 3-sample median.
+- `pit_spike_report` allocated a 9-slot stack but iterated 25 neighbours
+  (5x5), raising `IndexError` on every call with the default window.
+- `DemGrid.stats()` returned `confirmed_cells: 0` whenever no cell was valid
+  yet, hiding the first-batch progress.
+- GeoTIFF tag 42113 (`GDAL_NODATA`) held the citation; it now holds `-9999`
+  and the citation moved to 42112 (`GDAL_METADATA`).
+
+## B. Performance results
+
+Benchmarks on this host (4-core x86-64, Python 2.7.17 for ROS nodes, Python
+3.6.9 for the web app), 19,968-point scan, best of 5:
+
+| Stage | Before | After | Speed-up |
+| --- | ---: | ---: | ---: |
+| Converter inner loop (py2) | 115.4 ms | 31.8 ms | 3.6x |
+| Converter inner loop (py3) | 83.6 ms | 17.8 ms | 4.7x |
+| Exporter voxel packing (py2) | 243.2 ms | 17.5 ms | 13.9x |
+| Exporter voxel packing (py3) | 151.0 ms | 9.0 ms | 16.8x |
+
+The converter's remaining cost is ROS 1 message construction/serialisation
+(one `CustomPoint` object per point; ROS 1 has no typed message array), not the
+numpy work. The exporter numbers exclude TCP send.
+
+Live full-stack replay, `recording_204159` (967.5 s, 9,675 LiDAR frames),
+FAST-LIO2 Release, loop closure off, `NO_DEM=1`:
+
+| Metric | Value | Target |
+| --- | ---: | --- |
+| `/livox/lidar` | 10.03 Hz | — |
+| `/livox/lidar_custom` | 10.04 Hz | ≥ 9.9 Hz — PASS |
+| Dropped converted scans | 0 (rates equal over a 20 s window) | 0 — PASS |
+| `/Odometry` | 10.04 Hz live; 9,618 states / 967.1 s = **9.94 Hz** | ≥ 9.5 Hz — PASS |
+| End-to-start (10 s window means) | 0.070 m horizontal, **0.143 m 3-D** | ≤ 0.15 m — PASS |
+| Gravity change (first→last) | **0.574°**, \|g\| 9.809 m/s² | < 1° — PASS |
+| CPU | fastlio ~90 %, converter ~80 %, exporter ~5 %, bridge ~5 %, Flask ~1 % | — |
+| RAM / swap | 2.88 / 3.73 GB used, 0.70 GB swap | — |
+| Build | `CMAKE_BUILD_TYPE=Release`, `-O3 -DNDEBUG`; FAST_LIO commit `7cc4175` + local CMake change | — |
+
+The earlier 2.24 Hz registration on the same bag was CPU contention from the
+DEM worker plus the old converter/exporter; with the DSM worker off and both
+hot loops vectorised, every scan is registered. The exporter reached its
+2,000,000-voxel cap (148 tiles) and then dropped new voxels by design.
+
+DSM offline run (`~/lidar_dem_diagnostics/loop1/bag_map.pcd`, 1,474,701
+points, 74 batches of 20,000, 0.5 m cells):
+
+| Stage (per batch) | median | p95 |
+| --- | ---: | ---: |
+| Corridor | 1.2 ms | 1.8 ms |
+| Voxel noise filter | 15.0 ms | 17.6 ms |
+| Robust elevation | 4.2 ms | 5.4 ms |
+| Grid aggregation | 0.5 ms | 0.8 ms |
+| Pit/spike diagnostics | 3.4 ms | 52.4 ms |
+| Publish serialisation | 0.1 ms | 0.2 ms |
+| **Whole batch** | **26.3 ms** | **66.1 ms** |
+
+Publish payload 216 KB (248x218 grid). With the 2 s / 20,000-point flush the
+worker is far below real time; the measured end-to-end publish latency is the
+flush interval plus the batch time, well under the 5 s target.
+
+## C. DSM quality results
+
+Same offline map, 30 m corridor:
+
+| Metric | Value | Target |
+| --- | ---: | --- |
+| Corridor points kept | 1,441,423 / 1,474,701 (97.7 %) | — |
+| Occupied 0.5 m cells, raw → noise-filtered | 22,755 → 21,653 | — |
+| Published DSM cells | 11,299 (49.7 % of raw, 52.2 % of noise-filtered) | — |
+| Cells >1 m below 5x5 median (pit ratio) | **9.08 %** | < 0.5 % — **FAIL** |
+| Cells >2 m above 5x5 median (spike ratio) | 7.89 % | diagnostic |
+| Flat-patch P1–P99 spread | **5.75 m** | < 0.3 m — **FAIL** |
+| Cells at x > 45 m (ghost field) | **114** | ~0 — **FAIL** |
+| Elevation range | −1.73 … +18.82 m | — |
+| GeoTIFF | 218x248 Float32, 0.5 m, nodata −9999, 42,798 nodata cells | valid |
+
+Rank comparison on the same data (before the final pit masking): rank 3 →
+13,645 cells, rank 2 → 14,368, rank 1 → 15,337. The 3rd-highest rule costs
+~11 % coverage relative to the highest return, so it was kept as the default
+rather than replaced by a fallback.
+
+**These targets are not met, and the numbers must not be read as a DSM defect
+alone.** The input is the raw FAST-LIO2 map from the earlier 2.24 Hz run
+(2026-12-08), which the previous diagnostics already showed to contain ghost
+clusters (ground p1 −11 m, +42 m outliers) and a tilted surface. The DSM
+inherits that map: the low cells are far-field ghosts, not tile seams, and the
+"flat patch" search never found a genuinely flat 10 m window. A clean,
+loop-closed or better-registered map is required before judging the DSM
+thresholds. Artefacts: `~/lidar_dem_diagnostics/loop1/dsm_eval/`
+(`dsm_eval.json`, `dsm_current.tif`, `dem_meta.json`, `dsm_top_view.png`,
+`dsm_3d.png`).
+
+## D. Tests
+
+Executed and passing:
+
+- `python3 -m unittest tests.test_dsm -v` — **20/20 OK**: stray high point does
+  not raise a cell; ghost pit detected/masked; supported depression kept;
+  spike counted; corridor inside/outside; noise filter rejects isolated point
+  and handles empty/small batches; 3rd-highest rank; <3 points ignored; two
+  batches required; same batch reprocessed does not increment; 3-sample median
+  follows the data; >3 m jump rejected; grid growth preserves cells; empty
+  batch safe; short batch leaves grid empty; full batch produces cells; LVD1
+  FULL+PATCH round trip; PATCH without FULL rejected; GeoTIFF metadata,
+  orientation, nodata and values.
+- `python2 tests/test_loop_closure.py -v` — 1/1 OK (unchanged back end).
+- `python3 -m py_compile` on `webapp/app.py`, `dem_hub.py`, `dem_service.py`,
+  `protocol.py`, `tests/test_dsm.py`; `python2 -m py_compile` on
+  `livox_pc2_to_custom.py`, `slam_voxel.py`, `slam_web_bridge.py`;
+  `bash -n` on `start_slam.sh`, `start_dem.sh`, `start_all.sh`;
+  `node --check` on `dem_view.js` and `app.js`.
+
+Not executable here:
+
+- No hardware-in-the-loop DSM run against a live sensor (the 967.5 s bag was
+  replayed, but the DSM worker was disabled to measure Gate A cleanly; the DSM
+  was evaluated offline on the real map instead).
+- No second-machine/Nano run.
+- Absolute DSM accuracy is unverified (no survey/GNSS reference).
+
+## E. Remaining issues
+
+- DSM quality targets fail on the available map (see C). Re-run the offline
+  evaluation on a clean loop-closed map before tuning thresholds.
+- The pit mask (`hits <= 2`) removed 33 cells in the final grid-wide pass but
+  the per-batch pass masks more; on a noisy map this can erase barely
+  confirmed cells. `--pit-max-hits` and `--max-jump` are the tuning knobs.
+- The 3rd-highest-per-batch rule needs ≥3 points per cell per batch; with
+  sparse scans this costs ~11 % coverage versus rank 1 (measured above).
+- The converter is still ~32 ms/scan in Python 2; the remaining cost is ROS 1
+  message construction/serialisation. Removing the adapter entirely needs
+  native `CustomMsg` (`xfer_format=1`) plus a FAST-LIO2 rebuild against
+  `livox_ros_driver2` and a PointCloud2 adapter for the dashboard/recorder.
+- The exporter hit its 2,000,000-voxel cap on the 16-minute run; raise
+  `max_voxels` only with the RAM cost in mind.
+- `README.md` still describes the old DTM/PDAL worker; it was not rewritten in
+  this change (AGENTS.md and this report are authoritative).
+- Tracked `.pyc` files remain in git (the new `.gitignore` only prevents new
+  ones); removing them from the index was not requested.
+
+## F. Commands
+
+```bash
+# tests
+python3 -m unittest tests.test_dsm -v
+python2 tests/test_loop_closure.py -v
+
+# compile / syntax
+python3 -m py_compile webapp/app.py webapp/dem_hub.py webapp/dem_service.py \
+  webapp/protocol.py tests/test_dsm.py
+python2 -m py_compile slam_ws/src/lidar_slam_bridge/scripts/livox_pc2_to_custom.py \
+  slam_ws/src/lidar_slam_bridge/scripts/slam_voxel.py \
+  slam_ws/src/lidar_slam_bridge/scripts/slam_web_bridge.py
+bash -n scripts/start_slam.sh scripts/start_dem.sh scripts/start_all.sh
+node --check webapp/static/js/dem_view.js
+
+# benchmarks (isolated, no ROS)
+python2 /tmp/bench_slam.py
+python3 /tmp/bench_slam.py
+
+# DSM offline evaluation on the real map
+python3 /tmp/eval_dsm.py
+
+# Gate A: full replay (isolated master, no tunnel, no DSM worker)
+mkdir -p /tmp/gateA/roslog
+setsid env ROS_MASTER_URI=http://127.0.0.1:11312 ROS_LOG_DIR=/tmp/gateA/roslog \
+  NO_TUNNEL=1 NO_DEM=1 SLAM_BACKEND=fastlio2 bash -c \
+  'python2 /opt/ros/melodic/bin/rosmaster --core -p 11312 -w 3 & sleep 3; \
+   exec ./scripts/start_all.sh /home/rajesh/sensor_recording/2026-12-08/recording_204159/lidar_data/livox_20261208_204159.bag' \
+  > /tmp/gateA/run.log 2>&1 &
+# rates
+source scripts/ros_py2_env.sh; ros_py2_sanitize
+export ROS_MASTER_URI=http://127.0.0.1:11312
+source ~/pdal_dem/fastlio_ws/devel/setup.bash
+rostopic hz /livox/lidar /livox/lidar_custom /Odometry
+
+# rebuild FAST-LIO2 as Release (if building in this checkout)
+cd slam_ws && catkin_make -DCMAKE_BUILD_TYPE=Release
+```

@@ -38,6 +38,7 @@ class LivoxPc2ToCustom(object):
         self.frame_override = rospy.get_param("~frame_override", "")
         self.frame_count = 0
         self.warned = False
+        self._dtype_cache = {}
 
         self.CustomMsg, self.CustomPoint = self._load_messages(self.msg_pkg)
 
@@ -84,20 +85,28 @@ class LivoxPc2ToCustom(object):
 
         names = [n for n in ("x", "y", "z", "intensity", "tag", "line",
                              "timestamp") if n in fields]
-        formats = []
-        for name in names:
-            if name == "timestamp":
-                formats.append("<f8" if fields[name].datatype == 8 else "<f4")
-            elif name in ("tag", "line"):
-                formats.append("<u1")
-            else:
-                formats.append("<f4")
-        dtype = np.dtype({
-            "names": names,
-            "formats": formats,
-            "offsets": [fields[n].offset for n in names],
-            "itemsize": msg.point_step,
-        })
+        cache_key = (tuple(names),
+                     tuple(fields[n].offset for n in names),
+                     tuple(fields[n].datatype for n in names),
+                     int(msg.point_step))
+        dtype = self._dtype_cache.get(cache_key)
+        if dtype is None:
+            formats = []
+            for name in names:
+                if name == "timestamp":
+                    formats.append("<f8" if fields[name].datatype == 8
+                                   else "<f4")
+                elif name in ("tag", "line"):
+                    formats.append("<u1")
+                else:
+                    formats.append("<f4")
+            dtype = np.dtype({
+                "names": names,
+                "formats": formats,
+                "offsets": [fields[n].offset for n in names],
+                "itemsize": msg.point_step,
+            })
+            self._dtype_cache = {cache_key: dtype}
         cloud = np.frombuffer(msg.data, dtype=dtype, count=count)
 
         header_ns = int(round(msg.header.stamp.to_sec() * 1e9))
@@ -124,23 +133,40 @@ class LivoxPc2ToCustom(object):
         out.lidar_id = np.uint8(0)
         out.rsvd = [0, 0, 0]
 
-        intensity = cloud["intensity"] if "intensity" in names else np.zeros(count)
-        tag = cloud["tag"] if "tag" in names else np.zeros(count, dtype=np.uint8)
-        line = cloud["line"] if "line" in names else np.zeros(count, dtype=np.uint8)
+        # Vectorised field preparation: only the per-point message objects have
+        # to be built in Python (ROS 1 has no typed array of message structs).
+        # numpy scalar indexing/int()/min()/max() per point was the dominant
+        # cost (~90 ms per 20k-point scan); list conversion moves it into C.
+        if "intensity" in names:
+            raw = np.nan_to_num(np.asarray(cloud["intensity"],
+                                           dtype=np.float32))
+            reflectivity = np.clip(np.trunc(raw), 0, 255).astype(np.uint8)
+        else:
+            reflectivity = np.zeros(count, dtype=np.uint8)
+        tags = (np.asarray(cloud["tag"], dtype=np.uint8) if "tag" in names
+                else np.zeros(count, dtype=np.uint8))
+        lines = (np.asarray(cloud["line"], dtype=np.uint8) if "line" in names
+                 else np.zeros(count, dtype=np.uint8))
 
+        xs = cloud["x"].tolist()
+        ys = cloud["y"].tolist()
+        zs = cloud["z"].tolist()
+        offsets = offsets.tolist()
+        reflectivity = reflectivity.tolist()
+        tags = tags.tolist()
+        lines = lines.tolist()
+
+        Point = self.CustomPoint
         points = [None] * count
-        xs = cloud["x"]
-        ys = cloud["y"]
-        zs = cloud["z"]
         for i in xrange(count):
-            point = self.CustomPoint()
-            point.offset_time = np.uint32(offsets[i])
-            point.x = float(xs[i])
-            point.y = float(ys[i])
-            point.z = float(zs[i])
-            point.reflectivity = np.uint8(min(255, max(0, int(intensity[i]))))
-            point.tag = np.uint8(tag[i])
-            point.line = np.uint8(line[i])
+            point = Point()
+            point.offset_time = offsets[i]
+            point.x = xs[i]
+            point.y = ys[i]
+            point.z = zs[i]
+            point.reflectivity = reflectivity[i]
+            point.tag = tags[i]
+            point.line = lines[i]
             points[i] = point
         out.points = points
         self.publisher.publish(out)

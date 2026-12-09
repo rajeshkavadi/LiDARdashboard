@@ -2514,3 +2514,126 @@ Data: `~/lidar_dem_diagnostics/loop1/` — `mat_pre.txt` (md5
 `dcb09f22faa6680b48e44944a48ebac7`), `bag_map.pcd` (1,474,701 pts),
 `dem_offline/` (GeoTIFF + 68,839-pt ground PCD), `dem_live/`, `plots/` (10
 PNGs), `logs/` (JSON per stage + analysis scripts + `start_all_loop1.log`).
+
+---
+
+# 2026-12-09 (follow-up) — live DEM, converter, native CustomMsg, loop closure
+
+Second-stage read-only diagnostics on the same recording. **No source, config,
+launch file, script, default or dataset was modified, nothing was installed, and
+FAST-LIO2 was not rebuilt.** Only this file and `claude_answers.md` changed in
+the repo; all new artefacts are under
+`~/lidar_dem_diagnostics/loop1/followup/`.
+
+Bag (the only one used):
+`/home/rajesh/sensor_recording/2026-12-08/recording_204159/lidar_data/livox_20261208_204159.bag`
+(967.5 s, 9,675 `/livox/lidar`, 193,505 `/livox/imu`, no GPS). Baseline is the
+preserved 2026-12-08 replay (`LOOP_CLOSURE=0`, isolated master
+`127.0.0.1:11312`).
+
+## Reports, plots, logs
+
+`followup/{live_dem_analysis,converter_throughput_analysis,
+native_custommsg_architecture,loop_closure_review,followup_diagnostics}.md`,
+8 plots (`plots/01…08`), and `followup/logs/` (JSON per investigation,
+`pdal_availability.log`, `bag_info.log`, `exact_commands.md`, `f_summary.json`).
+
+## Measured findings
+
+**Live DEM fails the corridor criterion.** `dem_live/current.tif`, 10 m corridor:
+p1 −3.432, p50 −1.107, p99 +0.147 → **spread 3.579 m** (target 0.3); 707 of
+9,693 valid cells (7.3 %) below −2 m. Offline DEM spread 16.249 m; in-memory
+offline grid 11.122 m. The TIF is faithful per cell (offline same 3,911 cells:
+grid 10.91 vs TIF 10.87) and only *adds* radius-interpolated cells; observed-only
+live cells still give 2.331 m, so the failure is real.
+
+**Low cells are far-field, not a loop seam.** 4,010 cells < −2 m; median 18.33 m
+from the trajectory; **0 within 2 m** of start or end (the poses are 0.10 m
+apart); largest cluster 3,122 cells at (54.08, 2.88), z min −5.213. Deepest
+corridor cells are still near the path: (40.77, 5.76) −6.154 at 2.95 m,
+(7.27, −0.24) −5.749 at 1.34 m.
+
+**Offline classifier history corrected.** The offline run had 3 PDAL successes,
+**5 SIGSEGV**, then the `pdal_failures < 5` gate
+(`webapp/dem_service.py:111`) forced numpy for **39 more tiles** — "5 crashed +
+39 forced", not "5 fallback tiles". 96.9 % of live low cells sit in numpy tiles
+vs 2.9 % in crashed tiles. The live DEM (0 PDAL failures) still fails, so PDAL
+failure is not the live root cause.
+
+**Converter is a hard ceiling and drops scans.** 90 s replay: native 10.00 Hz
+(900); converter only 7.06 Hz (637, −29.2 %); with FAST-LIO2 5.57 Hz (504,
+−44.0 %). FAST-LIO2 consumes 99.2 % of delivered scans (queue 200,000), so the
+loss is in the converter. Cost: 0.21 ms parse + **79.7 ms Python per-point loop**
++ 12.8 ms serialize = 93.2 ms (10.7 Hz ceiling); real `_on_cloud` 105.8 ms.
+`queue_size=2` turns the block into loss.
+
+**Native CustomMsg is possible but not a quick win.** `livox_ros_driver2`
+supports `xfer_format=1` and publishes `livox_ros_driver2::CustomMsg` on the same
+`/livox/lidar` (`src/lddc.cpp:568-593`; upstream MID-360S launch defaults to 1).
+Fields are identical to `livox_ros_driver/CustomMsg`, but ROS 1 matches by type
+name, so FAST-LIO2 (`~/pdal_dem/fastlio_ws`, built against `livox_ros_driver`)
+must be rebuilt, and a CustomMsg→PointCloud2 adapter is required because
+`ros_bridge.py` and the recorder need PointCloud2. On this host it would not
+raise the rate (FAST-LIO2 is the ~5.5 Hz limit).
+
+**Loop closure: on by default, cheap until it fires.** `loop_closure=true`
+(`mid360_slam_web.launch:16`), `LOOP_CLOSURE=1` (`scripts/start_slam.sh:67`).
+Controlled 120 s A/B with the exporter attached: 5.347 Hz (off) vs 5.456 Hz
+(on) = **+2.0 %**, no loop accepted (`keyframes=38 loops=0`). A correction
+rebuilt the map to **40 % of voxels / 30 % of trajectory vertices** and blocks
+the cloud callback; two corrections landed 1.3 s apart in the captured run.
+Each correction sends `MAP_RESET` → `map_ingest.py:135-141` → `app.py:355` →
+`DemService.reset()`, i.e. **the whole DEM is wiped**.
+
+This also corrects the earlier attribution: the 2.24 Hz registered rate in the
+`loop1` baseline was **not** loop closure (it was off) but Flask + DEM +
+exporter + bridge contention on 4 cores; without them the pipeline runs at
+5.35–5.57 Hz.
+
+**Near-path sparsity is not beam geometry.** Ground density is highest near the
+path (28.2 pts/occupied 1 m cell at 0–2 m, 33.9 at 6–8 m) and falls with distance
+(5.7 at 38–40 m); empty cells rise 4.8 % → 19.7 % (8–10 m) → 58 % (20–22 m) →
+84.7 % (38–40 m). The −7° lowest beam touches ground at 9.20–12.79 m for the
+inferred 1.13–1.57 m height, which explains a single-scan ring, not the observed
+profile.
+
+## Prioritized plan (nothing implemented)
+
+1. **P1** add outlier rejection before the per-cell minimum
+   (`webapp/dem_service.py:118-140` has only `filters.smrf`/`filters.range`;
+   PDAL 1.6.0 offers `filters.outlier` and `filters.elm`). Validate
+   corridor p99 − p1 < 0.3 m with ground points down ≤20 %.
+2. **P2** stop the DEM reset on loop correction (`map_ingest.py:135-141`,
+   `app.py:355`): re-seed/patch cells instead.
+3. **P3** rewrite the converter without the per-point Python loop
+   (`livox_pc2_to_custom.py:143-155`); target ≥9.9 Hz with 0 loss.
+4. **P4** native CustomMsg via `xfer_format=1` + FAST-LIO2 rebuild + a
+   PointCloud2 adapter (10-file list in `native_custommsg_architecture.md` D6).
+5. **P5** move pose-graph optimisation off the cloud callback
+   (`slam_web_bridge.py:366-380`).
+6. **P6** make the offline classifier deterministic (remove/replace the
+   `pdal_failures < 5` silent switch).
+7. **P7** document that `current.tif` includes radius-interpolated cells.
+
+## Verification done here
+
+* `bash -n` on `scripts/f_loop_closure_ab.sh`; all analysis scripts ran clean
+  (`python3`), and every ROS command ran after `ros_py2_sanitize` on master
+  11312.
+* A/B numbers above are from `logs/f_summary.json`; throughput numbers from
+  `logs/c_summary.json`, `c_profile.json`, `c_profile_breakdown.json`.
+* PDAL capability probe in `logs/pdal_availability.log`.
+* No loop-closure-enabled full-stack run was performed in this session; the
+  correction-path numbers come from the preserved
+  `logs/roslog/675119fc-.../slam_web_bridge-3.log` of 2026-12-08.
+* The live in-memory `DemGrid` was not preserved on 2026-12-08, so only the TIF
+  and `dem_meta.json` could be analysed; this is stated in the report.
+
+## Known limits of these results
+
+* Absolute DEM accuracy is unverified (no survey/GNSS).
+* The offline 47-tile history is only reproducible for the first 16 tiles and
+  the 5 crashing tiles (the replay produced 64 tiles, diverging at index 16).
+* No test on the Nano or a second machine.
+* `~/pdal_dem/fastlio_ws` is outside this repository; the native-CustomMsg plan
+  would change a build that is not tracked here.

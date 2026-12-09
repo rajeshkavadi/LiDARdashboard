@@ -2392,21 +2392,125 @@ tiles stream; the offline pass classifies each tile once without a halo.
 Note: the DEM tails are still dominated by low outliers (min −25 m). Ground
 classification is the weak link, not tile seams (local strip median 0.089 m).
 
-## Still to do tomorrow
+## Status: completed 2026-12-09
 
-1. Run (the interrupted) `stage456_gravity_traj_plane.py` to produce
-   `logs/stage456.json`: robust ground plane (normal, tilt vs map Z and vs
-   initial gravity), ground-height-relative-to-trajectory median/spread.
-   The script exists and is the only missing numeric stage.
-2. Run `stage9_plots.py` to fill `plots/` with the 10 required images.
-3. Write `~/lidar_dem_diagnostics/loop1/claude_answers.md` with the 12-item
-   table, PASS/FAIL per item, exact commands/paths, and the A–J engineering
-   conclusions.
-4. Verdict so far (confirmed): startup was stationary and IMU init was correct
-   (0.995 g, 9.86 m/s²/g); gravity stable to 0.64°; return-to-start error
-   0.11 m 3-D. Remaining failure is the DEM/ground classification spread
-   (11.1 m p1–p99, low ghosts), not gravity, not tile stitching.
-5. Caveats to state in the report: 16-min recording did not match the intended
-   50–100 m loop; FAST-LIO2 ran at 2.24 Hz (78 % scans not registered) on this
-   host; map export covers ~96 % of the bag (end export truncated); the final
-   10 s stationary period was not independently verified as still.
+Stages 4, 5, 6 and 9 were finished the next day; the full 12-item report with
+PASS/FAIL per item and the A–J conclusions is in `claude_answers.md` §12. See
+the 2026-12-09 section at the end of this file for the final numbers.
+
+---
+
+# 2026-12-09 — loop1 diagnostic finished (12/12 items, plots, report)
+
+Completion of the `recording_204159` diagnostic that was left mid-stage on
+2026-12-08. **No project code, config, launch file, FAST-LIO2/DEM parameter or
+dataset was modified, built or installed.** Only documentation changed in the
+repo (`claude_answers.md` §12 and this file); everything else is generated
+artefacts under `~/lidar_dem_diagnostics/loop1/`. The 2026-12-08 replay (isolated
+ROS master on port 11312, `LOOP_CLOSURE=0`, workspace
+`~/pdal_dem/fastlio_ws`, message package `livox_ros_driver`) is the data
+source; it was not re-run.
+
+## Tooling note
+
+The diagnostic helper `logs/analysis_lib.py` had a bug in `robust_plane` (the
+subset mask was applied to a full-length array), which is why Stage 4–6 had
+aborted the previous night. Fixed in that helper only; Stage 4–6 then ran
+(`stage456_run.log`) and produced `stage456.json`.
+
+## Final numbers (all from `logs/*.json`)
+
+Recording (item 1): 967.52 s, 9,675 `/livox/lidar` (9.99 Hz), 193,505
+`/livox/imu` (201.7 Hz), no GPS topics, median 19,968 pts/frame
+(17,280–22,848), no IMU gap > 0.05 s. Still for the first ~30 s (motion onset
+in the 30–40 s window); the **last 10 s are not still** — a 4.96 rad/s gyro spike
+sits at t ≈ −5 s, so only the **final ~4.2 s** are static.
+
+IMU init (item 2): first 20 samples mean acc `(0.011, 0.002, 0.995)` g,
+|a| 0.9951 g, max gyro 0.0124 rad/s; 1 s and 10 s windows stay within
+0.9946–0.9957 g and ≤0.0144 rad/s → **PASS**. FAST-LIO2 `MAX_INI_COUNT (10)`
+scales by `9.81/|mean_acc|` = 9.86 m/s²/g here (correct).
+
+Replay / first state (item 3): 2,163 FAST-LIO2 states over 964 s = **2.24 Hz**
+(median dt 0.200 s), first state at **0.900 s**, inside the stationary
+window → **PASS**; ~78 % of 10 Hz scans were not registered on this 4-core
+host.
+
+Gravity (item 4): first `(−0.1165, 0.0112, −9.8083)`, last
+`(−0.1628, −0.0884, −9.8073)`; magnitude 9.8090 m/s² at both ends;
+initial→final **0.642°**, worst-vs-first 0.808°; tilt from map −Z 0.684° →
+1.082° → **PASS**.
+
+Return-to-start (item 5): start mean `(0.0052, −0.0239, −0.0156)`, end mean
+`(0.0669, −0.0135, 0.0792)`; Δ 0.0617/0.0104/0.0949 m → horizontal
+**0.063 m**, vertical **0.095 m**, 3-D **0.114 m**. Last-4.2 s only:
+0.083/0.018/0.085 m. Raw endpoint − first pose = 0.106 m → **PASS**
+(targets 1.0 m horizontal, 0.3 m vertical).
+
+Ground plane (item 6): normal `(0.0283, 0.0009, 0.9996)`, 33,891 inliers
+(87.6 %), RMS 0.103 m, tilt **1.62°** from map Z, **0.946°** from initial
+gravity, 0.806° from mean gravity → **PASS** (gravity-aligned map).
+Trajectory (item 7): 255.12 m 3-D / 250.97 m XY, extent 55.0 × 39.4 m,
+z range 1.51 m (−0.750..+0.763), mean speed 0.26 m/s — essentially level.
+Ground sits median **−1.133 m** below the trajectory (mean −1.103, std 0.622,
+p05 −1.379, p95 −0.551); 1.13–1.57 m inferred sensor height.
+Ground-z corridor: p01 −2.221, p50 −1.180, p99 +0.116, spread 2.337 m,
+std 0.783; detrended spread only 0.439 m.
+
+DEM (item 8): 1,474,701 map points, 1,474,578 classified, ground 68,839
+(4.67 %), 47 20 m tiles, **5 PDAL 1.6.0 SIGSEGV fallbacks**, grid 327 × 358,
+10,682 valid / 106,384 nodata cells, elevation −26.58..+26.25 m. Corridor
+(10 m): 3,919 valid / 6,711 invalid cells (10,630 cells, 2,657.5 m²),
+38,684 ground points, 30.1 per occupied 1 m cell (1,286 cells). DEM cells
+within 10 m: p01 −11.11, p50 −1.19, p99 +0.014 → **spread 11.12 m (FAIL <
+0.3 m)**, std 1.82, min −25.15, max +10.86; 326 cells < −2 m, 108 < −5 m,
+48 < −10 m, only 4 > +2 m; p95−p05 1.907 m, IQR 0.904 m. Stacked layers
+3/3,987 cells (0.075 %). The failure is low-outlier cells lifted by the
+per-cell `np.fmin` aggregation, not an offset (median is −1.19 m).
+
+Tile seams (item 10): 13 tiles with ≥20 ground points, 17 tile-median pairs →
+median 0.298, p90 0.633, max 0.670 m, 0 pairs > 1 m. Local 1 m strips (15
+pairs) → median **0.089 m**, p90 0.214, max 0.266, 0 > 1 m → **PASS**
+(< 0.1 m); the tile-median metric is inflated by real slope.
+
+Live DEM for comparison (`logs/dem_status_block.json`, bag ~930 s): 144,527
+ground points, 32 tiles, grid 288 × 282, −6.15..+10.19 m, `error: null`,
+`reset_count: 1`, 150 batches, 0 PDAL failures. Higher count than offline
+because the live path classifies with a 3×3 halo; the offline pass does not.
+
+Images (item 11): all 10 required PNGs in `plots/`
+(`01_dem_preview.png` … `10_gravity_direction.png`), regenerated by
+`logs/stage9_plots.py`; the ground histogram and gravity panel were improved
+after visual review.
+
+## Verdicts
+
+- **PASS**: stationary startup; IMU init within 1.00 ± 0.02 g and
+  < 0.05 rad/s; gravity stable (< 0.81°) and 9.809 m/s²; return-to-start
+  ≤ 0.11 m 3-D; gravity-aligned ground plane (0.95°); tile seams negligible.
+- **FAIL**: DEM corridor spread 11.12 m p1–p99 against the 0.3 m target,
+  driven by ~8 % of cells below −2 m (min −25 m), not tile stitching.
+- **Not a FAST-LIO2 defect**: gravity, drift and plane alignment are all good
+  on this recording; no front-end change is justified by these numbers.
+
+## Caveats (must travel with the numbers)
+
+- The recording is a 16-min, 255 m walk (55 × 39 m), **not** the intended
+  50–100 m loop; only ~4.2 s of true final stillness, so the requested
+  final-10 s window includes motion and was reported both ways.
+- FAST-LIO2 registered 2.24 Hz here (~78 % of scans skipped); map/trajectory
+  are decimated while the live cloud stayed 10 Hz / ~20k pts.
+- `bag_map_end.pcd` is truncated and unusable; `bag_map.pcd` covers ~96 % of
+  the bag. No survey/GNSS reference exists, so absolute DEM accuracy is
+  unverified; sensor height (1.13–1.57 m) is inferred, not measured.
+- Offline DEM used 5 PDAL SIGSEGV→numpy fallbacks vs 0 live; prefer the live
+  DEM or one global classification pass for future evaluation.
+
+## Artefacts
+
+Report: `/home/rajesh/rviz_web_app/claude_answers.md` §12 (items 1–12,
+A–J conclusions, exact commands, confirmed/likely/unverified split).
+Data: `~/lidar_dem_diagnostics/loop1/` — `mat_pre.txt` (md5
+`dcb09f22faa6680b48e44944a48ebac7`), `bag_map.pcd` (1,474,701 pts),
+`dem_offline/` (GeoTIFF + 68,839-pt ground PCD), `dem_live/`, `plots/` (10
+PNGs), `logs/` (JSON per stage + analysis scripts + `start_all_loop1.log`).

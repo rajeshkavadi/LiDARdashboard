@@ -715,3 +715,481 @@ Diagnostics are in `~/lidar_dem_diagnostics/`:
 
 No repository file, SLAM setting, DEM parameter or dataset was modified.
 
+
+---
+
+# Loop-recording diagnostic — `recording_204159` (2026-12-09)
+
+Read-only validation of the controlled loop recording requested after the
+`OutdoorRoad_cut1.bag` distortion. No repository source, FAST-LIO2 config,
+launch file, DEM parameter or existing recording was modified. The only repo
+files touched are this report and `AGENTS.md`; all generated artefacts live in
+`~/lidar_dem_diagnostics/loop1/`.
+
+## 12.0 Scope, inputs and provenance
+
+| item | value |
+| --- | --- |
+| bag | `/home/rajesh/sensor_recording/2026-12-08/recording_204159/lidar_data/livox_20261208_204159.bag` |
+| bag size / duration | 4.8 GB / 967.52 s (16:07) |
+| start / end | 1796742742.44 (2026-12-08 20:42:22.44) / 1796743709.96 (20:58:29.96) |
+| topics | `/livox/lidar` 9,675 `sensor_msgs/PointCloud2`; `/livox/imu` 193,505 `sensor_msgs/Imu` |
+| FAST-LIO2 workspace used | `/home/rajesh/pdal_dem/fastlio_ws` (auto-selected by `scripts/fastlio2_ws.sh`) |
+| message package | `livox_ros_driver` |
+| FAST-LIO2 state log | `~/lidar_dem_diagnostics/loop1/mat_pre.txt`, md5 `dcb09f22faa6680b48e44944a48ebac7` (identical to the `Log/mat_pre.txt` copy) |
+| map point cloud | `~/lidar_dem_diagnostics/loop1/bag_map.pcd`, 1,474,701 points (export at bag time ≈ 930 s) |
+| DEM ground points | `~/lidar_dem_diagnostics/loop1/dem_offline/ground_points.pcd`, 68,839 points |
+| live DEM exports | `~/lidar_dem_diagnostics/loop1/dem_live/` |
+| analysis JSON | `logs/stage1_bag_imu.json`, `stage456.json`, `stage78.json`, `stage_final_stillness.json`, `stage_motion_profile.json`, `extra_stats.json`, `dem_corridor_robust.json`, `dem_status_block.json` |
+
+`mat_pre.txt` columns were used as `time, euler(3), position(3), extrinsic
+euler(3), T_L_I(3), velocity(3), gyro bias(3), accel bias(3), gravity(3)`, per
+`laserMapping.cpp`. The replay was performed on 2026-12-08 with
+`LOOP_CLOSURE=0` so the map, DEM and `mat_pre.txt` remain in the raw FAST-LIO2
+frame (loop closure would move the map into a corrected frame and hide
+return-to-start drift). `bag_map_end.pcd` is truncated (download interrupted)
+and was **not** used.
+
+## 12.1 Stage 1 — recording inspection (item 1)
+
+`rosbag info` is intact and readable. Topic statistics from
+`logs/stage1_bag_imu.json`:
+
+| measurement | value | target | verdict |
+| --- | --- | --- | --- |
+| LiDAR messages / rate | 9,675 / 9.987 Hz (frame-to-frame 10.000 Hz) | continuous | PASS |
+| IMU messages / rate | 193,505 / 201.70 Hz (frame-to-frame 200.00 Hz) | ≥100 Hz | PASS |
+| LiDAR inter-message dt | median 0.1000 s, min 0.0921 s, max 0.1075 s | no gaps | PASS |
+| IMU inter-message dt | median 0.00495 s, max 0.0204 s | no gaps | PASS |
+| IMU gaps > 0.05 s | 0 | 0 | PASS |
+| points per LiDAR frame | median 19,968 (17,280–22,848) | — | PASS |
+| GPS topics | **none** | disabled | PASS |
+| LiDAR vs first IMU | LiDAR starts 0.0825 s before the first IMU | — | PASS |
+| continuous single bag | one bag, no splits | one file | PASS |
+
+**Recording-condition verification (measured, not assumed):**
+
+| intended condition | measured | verdict |
+| --- | --- | --- |
+| fixed during startup | gyro ≤ 0.0168 rad/s in every 10 s window from 0–30 s; \|a\| ≈ 0.995 g | PASS |
+| ~10 s initial stillness | actually still for ~30 s; motion starts at t≈30 s | PASS (exceeded) |
+| picked up slowly | gyro mean 0.054 rad/s in 30–40 s, 0.33 rad/s in 40–50 s | PASS (gradual) |
+| walking loop 50–100 m | **255.1 m** 3D (251.0 m XY), 16 min, extent 55.0 × 39.4 m | **FAIL (not matched)** |
+| returned to original position | endpoint − first pose = 0.106 m (3-D) | PASS |
+| ~10 s final stillness | only the last **~4.2 s** are still; the 15–6 s tail contains motion, gyro peaks at **4.96 rad/s** at −5 s | **FAIL** |
+| carried upright | map Z is gravity-aligned (initial gravity 0.68° from −Z) | PASS |
+| chest height ≈1.5 m | fitted ground is 1.57 m below the sensor at the origin; ground-minus-trajectory median −1.13 m | consistent (indirect, no direct measurement) |
+
+The two failed conditions matter: the loop was ~2.5–5× longer than requested,
+and the trailing "static" window is not static. Stage 5 therefore also reports a
+valid last-4.2 s window (see 12.5).
+
+## 12.2 Stage 2 — IMU initialization (item 2)
+
+Driver units are **g** (Livox `lddc.cpp` copies `linear_acceleration` in g
+without multiplying by 9.81). Startup window statistics:
+
+| window | mean acceleration (x,y,z) [g] | \|a\| [g] | std \|a\| [g] | mean gyro [rad/s] | max \|gyro\| [rad/s] |
+| --- | --- | --- | --- | --- | --- |
+| first 20 samples | (0.01115, 0.00166, 0.99502) | **0.9951** | 0.0158 | (0.00386, −0.00107, −0.00213) | **0.01236** |
+| first 1 s (200) | (0.01108, 0.00113, 0.99537) | 0.9955 | 0.0158 | (0.00386, −0.00160, −0.00172) | 0.01426 |
+| first 10 s (2,000) | (0.01113, 0.00119, 0.99508) | 0.9952 | 0.0158 | (0.00368, −0.00151, −0.00168) | 0.01444 |
+
+Successive 0.5 s windows over 0–20 s give \|a\| = 0.9946–0.9957 g and max gyro
+0.0126–0.0144 rad/s. Gyro std components over the first 20 samples are
+(0.00484, 0.00437, 0.00100) rad/s.
+
+| criterion | expected | measured | verdict |
+| --- | --- | --- | --- |
+| acceleration magnitude | 1.00 ± 0.02 g | 0.9951 g (first 20), 0.9952 g (first 10 s) | **PASS** |
+| max gyro magnitude | < 0.05 rad/s | 0.01236 rad/s (first 20), 0.01444 rad/s (10 s) | **PASS** |
+| startup duration | ~10 s | stationary ~30 s | **PASS** |
+
+**FAST-LIO2 source in this checkout** (not assumed from another version):
+
+- `slam_ws/src/FAST_LIO/src/IMU_Processing.hpp:30` — `#define MAX_INI_COUNT (10)`.
+- `IMU_Processing.hpp:366` — initialization ends when `init_iter_num > MAX_INI_COUNT`, i.e. after ~11 IMU samples received with the first LiDAR frame (~0.05 s).
+- `IMU_Processing.hpp:196` — `init_state.grav = -mean_acc / mean_acc.norm() * G_m_s2`.
+- `IMU_Processing.hpp:266` — `acc_avr = acc_avr * G_m_s2 / mean_acc.norm()`.
+- `IMU_Processing.hpp:368` — `cov_acc *= pow(G_m_s2 / mean_acc.norm(), 2)`.
+
+With a true startup norm of 0.995 g the acceleration scale is
+`9.81 / 0.995 = 9.86 m/s² per g`, i.e. 0.5 % high, not the 6.3–7.8 m/s²
+seen on `OutdoorRoad_cut1.bag`. The initialization window here is genuinely
+static, so both the direction and the scale are correct.
+
+## 12.3 Stage 3 — replay through FAST-LIO2
+
+The recording was replayed on 2026-12-08 through the existing pipeline, against
+an isolated ROS master on port 11312 (the default 11311 had a stale
+root-owned `rosmaster`). Command actually used:
+
+```bash
+# one background master (roscore wrapper refuses when 11311 is stale)
+python2 /opt/ros/melodic/bin/rosmaster --core -p 11312 -w 3 \
+  __log:=~/lidar_dem_diagnostics/loop1/logs/roslog/ms12/master.log
+
+ROS_MASTER_URI=http://127.0.0.1:11312 \
+ROS_LOG_DIR=~/lidar_dem_diagnostics/loop1/logs/roslog \
+LOOP_CLOSURE=0 SLAM_BACKEND=fastlio2 NO_TUNNEL=1 \
+./scripts/start_all.sh \
+  /home/rajesh/sensor_recording/2026-12-08/recording_204159/lidar_data/livox_20261208_204159.bag
+```
+
+Evidence from `logs/start_all_loop1.log`:
+
+- `play_bag: .../livox_20261208_204159.bag`, `play_bag: playing once`.
+- `[slam] backend: FAST-LIO2 (workspace: /home/rajesh/pdal_dem/fastlio_ws)`.
+- `[slam] FAST-LIO2 message package: livox_ros_driver`.
+- `play_bag: topics ...: /livox/imu /livox/lidar`.
+- zero `Traceback` / `ERROR` lines in the 15 MB run log.
+
+`mat_pre.txt` and `mat_out.txt` were copied out of
+`~/pdal_dem/fastlio_ws/src/FAST_LIO/Log/` immediately after the run; the copies
+in `loop1/` are md5-identical to the originals.
+
+Throughput limitation measured on this 4-core host: FAST-LIO2 logged **2,163
+states over 964 s = 2.24 Hz** (median dt 0.151 s, max 1.499 s) against 9,675
+LiDAR scans at 10 Hz. About 78 % of scans were therefore not registered in real
+time, so the global map/trajectory are decimated. The live cloud and the IMU
+stream were unaffected.
+
+## 12.4 Stage 4 — initialization time and gravity (items 3, 4)
+
+| measurement | value | target | verdict |
+| --- | --- | --- | --- |
+| first FAST-LIO2 state | **t = 0.900 s** after bag start, pos ≈ (−0.0006, 0.0024, −0.0011) m | inside initial stillness | **PASS** |
+| initial gravity | (−0.11651, +0.01118, −9.8083) m/s², \|g\| = 9.8090 | — | — |
+| final gravity | (−0.16284, −0.08840, −9.80725) m/s², \|g\| = 9.8090 | — | — |
+| initial → final angular change | **0.6416°** | < 1° | **PASS** |
+| max angle from first estimate | 0.8076° | < 1° | **PASS** |
+| mean estimate vs first | 0.6600° | — | — |
+| tilt from map −Z (first / last / mean) | 0.684° / 1.082° / 1.105° | — | — |
+| gravity component std | (0.0225, 0.0219, 0.00044) m/s² | small | **PASS** |
+| magnitude stability | 9.8090 → 9.8090 m/s² | constant | **PASS** |
+
+Calculation: `angle = arccos(g0·g1 / (|g0||g1|))`, in degrees. This is a
+**direction** comparison; the magnitudes are reported separately. The single
+visible step in `plots/10_gravity_direction.png` at t≈30 s coincides with the
+sensor being picked up (not a filter instability), and the total excursion stays
+below the 1° target for the whole 16 min.
+
+## 12.5 Stage 5 — return-to-start drift (item 5)
+
+Two 10 s average windows were requested; because the final 10 s are not static
+(12.1), a valid last-4.2 s window is given as well.
+
+| window pair | ΔX (m) | ΔY (m) | ΔZ (m) | horizontal (m) | vertical (m) | 3-D (m) | verdict |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| first 10 s vs last 10 s (as requested) | +0.0617 | +0.0104 | +0.0949 | **0.0625** | **0.0949** | 0.1136 | PASS (<1.0 / <0.3) |
+| first 10 s vs last **4.2 s** (truly static) | +0.0818 | +0.0151 | −0.0180 | 0.0832 | 0.0180 | 0.0851 | PASS |
+| raw endpoint − first pose (no averaging) | +0.1009 | −0.0097 | −0.0304 | 0.1014 | 0.0304 | 0.1058 | PASS |
+
+Window means: first 10 s `(0.00522, −0.02390, −0.01564)` m (n=44 states); last
+10 s `(0.06690, −0.01351, +0.07923)` m (n=22). The last-10 s mean has std
+(0.048, 0.030, 0.166) m because it includes the −6…−4 s handling motion, which
+is exactly why the 4.2 s window is the honest stationary comparison. The final
+pose logged by FAST-LIO2 is `(0.1003, −0.0073, −0.0315)` m. The live exporter
+independently reported the same end pose at bag time 967 s,
+`(0.0883, −0.0121, −0.0302)` m, in `logs/status_timeline.log`.
+
+The dominant uncertainty is not drift: the 0.11 m residual is small compared
+with a body-width. Sensor mounting offset and the map-frame convention
+(first IMU frame) cannot be separated from true drift without a surveyed
+reference, but both are of the same sub-decimetre order.
+
+## 12.6 Stage 6 — ground plane and trajectory (items 6, 7)
+
+Ground selection method: the DEM pipeline's own PDAL SMRF ground mask was used
+(`dem_offline/ground_points.pcd`, 68,839 points). Points within 10 m (XY) of the
+FAST-LIO2 trajectory were kept (**38,684**), then a robust total-least-squares
+plane was fitted with iterative MAD clipping (2.5σ, 5 iterations,
+`logs/analysis_lib.py:robust_plane`). This avoids assuming that every low point
+is ground.
+
+| measurement | value | target | verdict |
+| --- | --- | --- | --- |
+| ground plane normal | (0.028268, 0.000880, 0.999600) | — | — |
+| plane centroid | (16.117, −7.706, −1.1215) m | — | — |
+| tilt from map Z | **1.621°** | ~1–2° on flat ground | **PASS** |
+| tilt from **initial gravity** | **0.946°** | ~1–2° | **PASS** |
+| tilt from mean gravity | 0.806° | — | PASS |
+| plane inlier ratio / residual RMS | 87.6 % / **0.103 m** | small | PASS |
+| plane height at map origin | −1.5705 m | ≈ −1.5 m (chest) | consistent |
+| trajectory height range | −0.750 … +0.763 m, range **1.514 m** | — | — |
+| trajectory elevation change (start→end) | **−0.0304 m** | ~0 | PASS |
+| ground relative to trajectory | median **−1.133 m**, mean −1.103, std 0.622, p05 −1.379, p95 −0.551 | ≈ −1.5 m | consistent |
+| ground Z within 10 m (points) | p01 −2.221, median −1.180, p99 +0.116 m; spread **2.337 m** | — | — |
+| same, detrended by fitted plane | p01 −0.198, p99 +0.242 m; spread **0.439 m** | <0.3 m (aspirational) | near miss |
+| low/high outliers | ground min −25.389 m, max +10.147 m | — | outliers present |
+
+This is the key improvement over `OutdoorRoad_cut1.bag`: the map frame **is**
+gravity-aligned here (plane 0.95° from the filter's initial gravity, versus
+~21° before), and the walk is essentially level (1.51 m of Z for 255 m of path,
+mean 0.43 % grade). The 2.34 m point spread is dominated by a small low-ghost
+population; after plane detrending the 1–99 % spread is 0.44 m. Median ground
+1.13 m below the sensor and the plane intercept 1.57 m are both consistent with
+carrying the sensor at chest height, though there is no direct height
+measurement.
+
+## 12.7 Stage 7 — DEM analysis (items 8, 9)
+
+The existing DEM pipeline was used unchanged: 20 m tiles, 3×3 halo, PDAL 1.6.0
+SMRF (1.0 m cell, slope 0.15, threshold 0.3 m, 18 m window), only the centre
+tile committed, lowest ground return per 0.5 m cell (`np.fmin`), nodata
+−9999.0, GeoTIFF/PCD/JSON exports. Offline input is the exported map
+(1,474,701 points). `webapp/dem_service.py` was imported and driven through its
+public ingest/process_tile/write_exports path; no parameter was changed.
+
+| offline DEM measurement | value |
+| --- | --- |
+| points classified / ground | 1,474,578 / **68,839 (4.67 %)** |
+| tiles / batches | 47 / 47 |
+| PDAL failures | **5** (SIGSEGV) → numpy fallback for the remaining tiles |
+| grid / resolution / origin | 327 × 358 / 0.5 m / (−71.0, −101.5) |
+| valid / invalid cells (whole grid) | 10,682 / 106,384 |
+| grid elevation range | −26.582 … +26.254 m |
+| **DEM cells within 10 m of trajectory** | **3,919 valid**; 6,711 invalid (63.1 %) of 10,630 corridor cells |
+| p01 / p50 / p99 | **−11.108 / −1.187 / +0.014 m** |
+| **spread p99−p01** | **11.122 m** (std 1.817) |
+| min / max | −25.154 / +10.860 m |
+| robust bulk (p05 / p95 / IQR) | −2.229 / −0.321 / 0.904 m |
+| low-tail cells | 8.32 % < −2 m, 2.76 % < −5 m, 1.22 % < −10 m |
+| high-tail cells | 0.10 % > +2 m |
+| ground points within 10 m | 38,684 |
+| ground points per m² | **14.56** (raster corridor area 2,657.5 m²) or 7.25 (analytic 10 m buffer) |
+| ground points per occupied 1 m cell | **30.08** (1,286 occupied cells) |
+| ground points per occupied 0.5 m DEM cell | 9.87 |
+| **stacked ground layers > 0.5 m in one 0.5 m cell** | **3 of 3,987 cells (0.075 %)** |
+
+| expected criterion | target | measured | verdict |
+| --- | --- | --- | --- |
+| DEM height spread within 10 m | < 0.3 m | **11.12 m p1–p99** (p5–p95 1.91 m) | **FAIL** |
+| stacked ground layers | ≈ 0 | 3 / 3,987 (0.08 %) | PASS |
+
+**Live `/api/status` dem block** (preserved verbatim in
+`logs/api_status_near_end.json` and `logs/dem_status_block.json`, bag time
+≈ 930 s):
+
+```json
+{
+  "status": "ready", "coordinate_mode": "LOCALIZED", "error": null,
+  "resolution": 0.5, "nodata": -9999.0,
+  "origin": [-62.0, -82.0], "width": 288, "height": 282,
+  "batches": 150, "tiles_completed": 32, "ground_points": 144527,
+  "min_elevation": -6.15443229675293, "max_elevation": 10.18929672241211,
+  "has_grid": true, "reset_count": 1,
+  "pdal_version": "pdal 1.6.0 (git-version: Release)"
+}
+```
+
+The live DEM is narrower (−6.15…+10.19 m) than the offline one
+(−26.58…+26.25 m) because it had **0 PDAL failures** and classified with a halo
+as tiles streamed; the offline pass lost 5 tiles to SIGSEGV and then used the
+numpy fallback. Both are reported rather than mixing them.
+
+Why the requested 0.3 m criterion fails: the DEM cell value is the **minimum**
+ground return in that cell, so a handful of isolated low returns (ground min
+−25.4 m) set the tails. The bulk is far tighter (p5–p95 = 1.91 m, IQR = 0.90 m)
+and, after removing the fitted plane, the ground-point spread is 0.44 m. The
+tail is not uniform under-sampling: 63 % of 0.5 m corridor cells are empty,
+while occupied cells have ~10 points, so the per-cell minimum is intrinsically
+sensitive to any low outlier.
+
+## 12.8 Stage 8 — tile-boundary discontinuities (item 10)
+
+Method identical to the previous diagnostic: 20 m tiles; (a) adjacent-tile
+median ground heights for tiles with ≥20 ground points; (b) local 1 m strips
+(±0.5 m) either side of every tile boundary in the same tile row/column.
+
+| metric | measured | target | verdict |
+| --- | --- | --- | --- |
+| tiles ≥20 ground pts / adjacent pairs | 13 / 17 | — | — |
+| tile-median difference: median | 0.2984 m | — | — |
+| tile-median difference: p90 / max | 0.6335 m / 0.6695 m | — | — |
+| tile-median pairs > 1 m | 0 | 0 | PASS |
+| **local 1 m-strip difference: median** | **0.0892 m** | **< 0.1 m** | **PASS** |
+| local strip p90 / max | 0.2136 m / 0.2658 m | — | — |
+| local strip pairs > 1 m (significant) | **0** | 0 | PASS |
+
+The requested median criterion passes on the physically meaningful local-strip
+metric. The 0.298 m tile-median value is inflated by real slope across a 20 m
+tile, not by a stitching step: no individual boundary exceeds 0.27 m locally
+and none exceeds 1 m in either metric. Tile seams are therefore **not** the
+remaining DEM problem.
+
+## 12.9 Stage 9 — diagnostic images (item 11)
+
+All ten required images were generated into
+`~/lidar_dem_diagnostics/loop1/plots/` and visually checked (non-empty,
+labelled, units shown):
+
+| # | file | content |
+| --- | --- | --- |
+| 1 | `01_dem_preview.png` | DEM (0.5 m cells, terrain colour, elevation m) with trajectory |
+| 2 | `02_cloud_topdown.png` | top-down 1.47 M-point map coloured by Z (m), start/end |
+| 3 | `03_cloud_3d_trajectory.png` | 3-D map + FAST-LIO2 trajectory |
+| 4 | `04_trajectory_start_end.png` | trajectory coloured by time, start/end, 0.11 m error annotation |
+| 5 | `05_height_profile.png` | trajectory Z vs distance along path (m) |
+| 6 | `06_ground_plane.png` | DEM ground points + robust fitted plane, tilt annotated |
+| 7 | `07_ground_height_dist.png` | ground Z within 10 m and ground-minus-sensor histograms |
+| 8 | `08_dem_height_dist.png` | DEM cell elevation histogram within 10 m (p1/p99 labelled) |
+| 9 | `09_tile_boundaries.png` | local 1 m-strip boundary jumps (bar + histogram) |
+| 10 | `10_gravity_direction.png` | gravity components (gz on right axis) and angle to initial g |
+
+Supporting JSON: `logs/stage456.json`, `logs/stage78.json`,
+`logs/stage1_bag_imu.json`, `logs/stage_final_stillness.json`,
+`logs/stage_motion_profile.json`, `logs/dem_corridor_robust.json`,
+`logs/extra_stats.json`, `logs/dem_status_block.json`.
+
+## 12.10 Twelve-item summary (item 12 inputs/outputs included)
+
+| # | evidence requested | measured value (units) | target | verdict | source / method |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `rosbag info`, frequencies, gaps | 967.52 s; LiDAR 9,675 @ 9.99 Hz, IMU 193,505 @ 201.7 Hz; max LiDAR dt 0.107 s; 0 IMU gaps >0.05 s; no GPS | complete, continuous | PASS | `rosbag info`; `stage1_bag_imu.json` |
+| 2 | startup IMU (first 1 s / first 20) | \|a\| 0.9951 g (20) / 0.9955 g (1 s); max gyro 0.0124 / 0.0143 rad/s | 1.00±0.02 g; <0.05 rad/s | PASS | `stage1_bag_imu.json`; `stage_motion_profile.json` |
+| 3 | FAST-LIO2 first state timestamp | **0.900 s** after bag start | inside 10 s stillness | PASS | `stage456.json`; `mat_pre.txt` |
+| 4 | initial/final gravity, angular change | (−0.1165,+0.0112,−9.8083) → (−0.1628,−0.0884,−9.8073) m/s²; **0.642°** | <1° | PASS | `stage456.json` |
+| 5 | return-to-start X/Y/Z | +0.0617 / +0.0104 / +0.0949 m; horiz **0.0625**; vert **0.0949**; 3-D 0.1136 (static-window 0.083/0.018/0.085) | horiz <1.0, vert <0.3 | PASS | `stage456.json` |
+| 6 | ground-plane tilt vs map Z / gravity | **1.62°** / **0.95°** (mean gravity 0.81°); residual RMS 0.103 m | 1–2° | PASS | robust plane, `stage456.json` |
+| 7 | ground height relative to trajectory | median **−1.133 m**; std 0.622 m; p05–p95 −1.379…−0.551 m; detrended spread 0.439 m | consistent with ~1.5 m mount | PASS (consistency) | `stage456.json`; `07_ground_height_dist.png` |
+| 8 | `/api/status` dem + DEM percentiles | live: 144,527 ground, −6.15…+10.19 m, ready, error null. Offline corridor: p1/p50/p99 = **−11.11 / −1.19 / +0.014 m**; spread **11.12 m**; 3,919 valid / 6,711 invalid | spread <0.3 m | **FAIL** | `dem_status_block.json`; `stage78.json` |
+| 9 | stacked ground layers >0.5 m | **3 / 3,987** occupied 0.5 m cells (0.075 %) | ≈0 | PASS | `stage78.json` |
+| 10 | tile-boundary discontinuity | local strip median **0.089 m**, p90 0.214 m, max 0.266 m; 0 pairs >1 m (tile-median 0.298/0.633) | median <0.1 m | PASS (local) / FAIL (tile-median) | `stage78.json`; `09_tile_boundaries.png` |
+| 11 | required images | 10 PNGs, all non-empty and labelled | 10 images | PASS | `~/lidar_dem_diagnostics/loop1/plots/` |
+| 12 | commands and paths | see 12.11 below | reproducible | PASS | this file |
+
+## 12.11 Exact commands and output paths
+
+Replay (executed 2026-12-08, recorded in `AGENTS.md`):
+
+```bash
+python2 /opt/ros/melodic/bin/rosmaster --core -p 11312 -w 3 \
+  __log:=~/lidar_dem_diagnostics/loop1/logs/roslog/ms12/master.log
+ROS_MASTER_URI=http://127.0.0.1:11312 \
+ROS_LOG_DIR=~/lidar_dem_diagnostics/loop1/logs/roslog \
+LOOP_CLOSURE=0 SLAM_BACKEND=fastlio2 NO_TUNNEL=1 \
+./scripts/start_all.sh \
+  /home/rajesh/sensor_recording/2026-12-08/recording_204159/lidar_data/livox_20261208_204159.bag
+```
+
+Analysis executed 2026-12-09 (all read-only, outputs permanent):
+
+```bash
+# Stage 1 (already captured): rosbag info + IMU/LiDAR timeline
+source /opt/ros/melodic/setup.bash
+rosbag info /home/rajesh/sensor_recording/2026-12-08/recording_204159/lidar_data/livox_20261208_204159.bag
+
+# Stage 4-6: gravity, return-to-start, ground plane
+cd ~/lidar_dem_diagnostics/loop1/logs
+python3 stage456_gravity_traj_plane.py \
+  /home/rajesh/lidar_dem_diagnostics/loop1/mat_pre.txt
+
+# Stage 7-8 (already captured 2026-12-08): real DemService on bag_map.pcd
+python3 stage78_dem_tiles.py
+
+# Extra today: final stillness, motion onset, corridor density
+source ~/rviz_web_app/scripts/ros_py2_env.sh && ros_py2_sanitize
+source /opt/ros/melodic/setup.bash
+python2 final_stillness.py
+python2 motion_profile.py
+
+# Stage 9: plots
+python3 stage9_plots.py
+```
+
+## 12.12 Final engineering conclusions
+
+**A. Was the sensor stationary during FAST-LIO2 initialization?**
+**Confirmed yes.** FAST-LIO2's first state is at t = 0.900 s. The IMU is still
+from 0–~30 s (gyro ≤ 0.017 rad/s, \|a\| = 0.995 g), far exceeding the ~10 s
+static period. The filter's initialization window (11 IMU samples from 0.9 s)
+falls inside it.
+
+**B. Correct gravity direction and acceleration scaling?**
+**Confirmed yes.** Initial gravity is 0.684° from map −Z and its magnitude is
+9.809 m/s². The startup acceleration norm of 0.995 g gives a normalization
+factor of 9.86 m/s²/g (0.5 % from 9.81), versus 6.3–7.8 m/s²/g on the
+problematic bag. The map frame ends up gravity-aligned.
+
+**C. Was gravity stable?**
+**Confirmed yes.** Direction changed by 0.642° first→last and never exceeded
+0.808° from the first estimate, below the 1° target, with constant magnitude.
+
+**D. Did the trajectory return to its starting position?**
+**Confirmed yes.** Requested 10 s windows give 0.063 m horizontal / 0.095 m
+vertical (3-D 0.114 m); the genuinely static last 4.2 s gives 0.083 / 0.018 /
+0.085 m; the raw endpoint is 0.106 m from the first pose. All within target.
+
+**E. Is the map geometrically consistent with flat ground?**
+**Confirmed near the trajectory, not in the far field.** The robust plane on
+38,684 ground points fits with 0.103 m RMS and 87.6 % inliers; the detrended
+ground spread is 0.44 m. But ground/dem minima reach −25 m and there are
+detached elevated clusters out to +26 m and 30–80 m from the path. The local
+surface is consistent; the global map still contains ghost/low outliers.
+
+**F. Is the ground plane aligned with gravity?**
+**Confirmed yes.** 0.946° from the initial gravity vector, 0.806° from the mean,
+1.62° from map Z. This is the clearest difference from `OutdoorRoad_cut1.bag`
+(~21°).
+
+**G. Is the DEM now trustworthy for terrain-height estimation?**
+**Partially — not yet as a terrain product.** The bulk agrees with the ground
+plane and the tile seams are negligible (0.089 m local median), but the
+requested 0.3 m spread fails at 11.12 m p1–p99 because per-cell minimum
+aggregation turns isolated low returns into 8 % of cells below −2 m; 63 % of
+0.5 m corridor cells are also empty. Use it qualitatively (surface shape, slope)
+near the trajectory; do not use it for absolute heights without outlier
+rejection and a coverage mask.
+
+**H. What causes the remaining error — SLAM, classification, rasterisation, or
+insufficient evidence?**
+**Ground classification / low outliers are the dominant cause, amplified by
+per-cell minimum aggregation.** SLAM drift, gravity and tile stitching are
+measured and pass their criteria. Evidence is sufficient for this attribution;
+the exact physical source of the low returns (multipath from glass/wet or
+specular surfaces, dynamic objects, grazing incidence) is **not** proven.
+
+**I. Does the evidence justify changes to FAST-LIO2 or the DEM?**
+**No change is justified for FAST-LIO2** based on this recording. For the DEM,
+the evidence *supports* (but does not authorize here) robust per-cell
+aggregation (e.g. lowest-cluster median or a low percentile instead of
+`np.fmin`), a distance-to-trajectory/connected-component prior, and a coverage
+mask; re-tuning SMRF is not indicated because the bulk surface is already
+consistent.
+
+**J. What should be done next?**
+1. **Re-record the bookends:** hold still ~10 s at the end and stop recording
+   before moving; the last ~4 s were static and the 10 s window included
+   handling motion. Keep the ~30 s static start.
+2. **Match the intended loop:** this was a 255 m, 16 min walk over 55 × 39 m,
+   not 50–100 m; a shorter loop makes drift/closure comparison cleaner.
+3. **Attack the low outliers:** inspect the −25 m returns (coordinates, local
+   geometry, intensity), then add robust cell aggregation and a
+   trajectory-proximity mask to the DEM worker. Measure the same p1–p99 spread
+   again; the target is 0.3 m.
+4. **Fix the offline harness:** 5 of 47 tiles hit a PDAL SIGSEGV and silently
+   fell back to numpy; the live run had 0 failures. Prefer the live DEM or a
+   single global classification pass for evaluation, and log which classifier
+   produced each tile.
+5. **Validate against a reference:** no direct ground truth exists for this
+   site. Use surveyed points or a level/GNSS reference before declaring any DEM
+   absolute accuracy.
+6. **Throughput:** FAST-LIO2 registered only 2.24 Hz on this host (78 % of
+   scans skipped), so the global map is decimated. If dense maps matter, run
+   the export offline or reduce the front-end load.
+
+### Confirmed vs likely vs unverified
+
+- **Confirmed by measurement:** startup stillness; correct gravity direction and
+  scaling; gravity stability (<0.81°); return-to-start (≤0.11 m); gravity-aligned
+  ground plane (0.95°); trajectory is level (1.51 m over 255 m); tile seams
+  negligible (0.089 m median, 0.27 m max); 3/3,987 stacked-layer cells.
+- **Likely (not proven):** the low DEM outliers are ghost/multipath returns
+  from reflective or wet surfaces and/or dynamic objects; per-cell minimum
+  aggregation is what lifts them into the DEM.
+- **Unverified:** sensor height (no direct measurement; 1.13–1.57 m inferred);
+  absolute terrain accuracy (no survey/GNSS reference); exact cause of each low
+  outlier; the final map export covers ~96 % of the bag because the end
+  download was truncated; the "10 s final stillness" was not met (only 4.2 s).
+

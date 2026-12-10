@@ -16,7 +16,7 @@ import protocol
 
 
 class DemHub(object):
-    def __init__(self, max_cells=4194304, event_log_size=1024):
+    def __init__(self, max_cells=4194304, event_log_size=64):
         self._cond = threading.Condition()
         self.max_cells = int(max_cells)
         self._grid = None
@@ -36,7 +36,9 @@ class DemHub(object):
             "error": None,
             "updated_at": None,
         }
-        self._events = collections.deque()
+        # Bounded event log: every entry is a full grid or a patch (up to a few
+        # hundred KB each), so an unbounded deque grew for the whole session.
+        self._events = collections.deque(maxlen=max(8, int(event_log_size)))
         self._event_seq = 0
         self._reset_count = 0
 

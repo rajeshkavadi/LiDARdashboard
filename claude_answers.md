@@ -1780,3 +1780,210 @@ from this run.
    Nano.
 6. **No commit and no push.** `git status` remains the authoritative change
    list.
+
+---
+
+# 16. 2026-12-10 (later) — laptop close-out: far_cells root cause, ground_like_p90, Flask CPU, pipeline audit
+
+Laptop only; **the Nano was not touched and no Nano claim is made**. Nothing was
+committed or pushed. The incoming dataset was not used — everything below is
+measured on artefacts already on this machine (`gateA_dsm_run2/map.pcd` +
+`traj.csv`: the `recording_204159` replay, 1,967,105 points, 4,604 poses) and on
+the running stack with synthetic-but-protocol-exact input.
+
+## A. Initial status (verified against the code, not the docs)
+
+* HEAD `25c54a3` "9.3 completed"; tree clean except the FAST_LIO submodule
+  (`CMakeLists.txt`, the Release fix). Branch `main`.
+* The 2026-12-09/10 implementation is present as described: DSM-only NumPy
+  pipeline, `min_cell_hits=1`, `max_jump=0`, median-of-3, `pit_max_hits=0`,
+  `VoxelIndex` int64 tiles, pre-serialized CustomMsg, `tifffile==2020.9.3`.
+* 44 python3 tests were green before this session; the previously reported Gate
+  A numbers (9.999 Hz, 0 dropped, 0.144 m 3-D drift, 0.58° gravity change) are
+  in `gateA_dsm_run2/api_status_final.json` and stand.
+
+## B. A — the 1,413 `far_cells` discrepancy
+
+| measurement | value |
+| --- | --- |
+| valid cells | 21,070 |
+| cells > 30 m from the walked path | 1,413 (6.71 %) |
+| their distance range | **30.01 – 36.90 m** |
+| cells > 38 m | **0** |
+| corridor keeps | 21,070 / 21,070 (100 %) |
+| cells the corridor wrongly rejects (dist ≤ 30 m) | 0.00 % (0 of 60,000 sampled) |
+
+**Root cause:** the metric and the filter defined "30 m" differently.
+`TrajectoryCorridor` keeps whole 5 m lookup cells whose near edge is inside the
+radius, so it admits real surface out to `radius + cell·√2` = 37.07 m; the
+evaluator scored exact point-to-pose > 30 m. Every "far" cell was therefore real
+surface on the outer ring, admitted by design.
+
+**Not the cause:** coordinate frames (both local metres), voxel indexing, cell
+aggregation, or visualisation. The corridor also does not *reject* valid cells —
+a pose-exact variant lost 0.01 % of ≤30 m points and admitted fewer, so the
+cell-centred rule stays.
+
+**Correction (metric, not filter):** `--ghost-distance` defaults to `auto` = the
+corridor admission bound; the JSON records `basis`, `corridor_bound_m` and
+`max_distance_m`; a new `cells_beyond_corridor_bound` is the real assertion.
+`--ghost-distance 30` reproduces the old number. The corridor threshold was
+**not** widened to hide anything.
+
+**Before → after (same map):** `ghost_cells_far` 1,413 → **0**,
+`cells_beyond_corridor_bound` 0, coverage unchanged at 21,070 cells (89.4 % of
+raw), plane violation 0.0 % both. No accuracy or coverage change.
+
+## C. B — `ground_like_p90` defined and validated
+
+Old: near-path cells, canopy cut at `delta > 2 m`, P90 of the raw delta (0.445 m
+here). Weaknesses: +2 m is not a ground cut (admits walls/hedges/vegetation
+above the sensor), ghosts below could be included, and the result depended on
+whatever the cut admitted.
+
+New (NumPy only, no classification, no PDAL):
+1. candidates = valid cells within `--traj-radius` (1 m) of the path;
+2. `delta = z_dsm − z_traj(nearest pose)`;
+3. ground level = **peak of the delta histogram** (0.05 m bins) inside the
+   plausible sensor-height window −3.0…−0.2 m (`_ground_level`): canopy is above
+   the sensor and excluded by construction, deep ghosts fall outside, and the
+   estimate is stable on few cells (`--ground-height` overrides);
+4. ground-like = `|delta − ground| ≤ --ground-band` (default **0.5 m**),
+   symmetric so below-ground ghosts are excluded too;
+5. reported: `ground_like_p90` (signed offset), `ground_like_abs_p90`,
+   `ground_like_offset_median`, `ground_height_m`, `canopy_cells` (still >2 m,
+   comparable), `above_band_cells`, `below_ground_cells`,
+   `ground_like_p90_legacy`.
+
+Validation (Gate A map):
+
+| | corrected | previous (legacy) |
+| --- | ---: | ---: |
+| ground height (estimated) | 1.11 m | 1.11 m |
+| ground-like cells | 138 | 505 |
+| ground_like_median | −1.109 m | −1.107 m |
+| **`ground_like_p90`** | **+0.064 m** | +0.100 m |
+| `ground_like_abs_p90` | **0.065 m** | 0.100 m |
+| offset median | +0.010 m | — |
+| canopy / above band / below band | 839 / 924 / 0 | 303 / 501 / 0 |
+| old metric (`..._legacy`) | 0.445 m | 0.479 m |
+
+The near-path ground is reproduced to **6.5 cm (P90)**. Sensitivity: band 1.0 m
+gives 0.69 m (22 cells of grass/kerb sit 0.5–1.0 m above ground), band 0.5 m
+gives 0.065 m — the distribution has a clear break at 0.5 m, hence the default.
+Robustness is covered by tests: canopy-only input returns `None` rather than a
+number, and isolated canopy/ghost populations do not move the estimate.
+
+## D. C — Flask CPU (two defects, both measured)
+
+Harness: the real backend + real DSM worker, fed through the real protocols
+(LVP1 19,968-point scans at 10 Hz to 8765; LVM1 tiles/poses at 10 Hz to 8766 with
+2,000 points/s), one browser consumer added at a time, 30 s each, CPU from
+`/proc/<pid>/stat`, % of one core.
+
+| consumer added | before | after |
+| --- | ---: | ---: |
+| ingest only | 4.0 | 3.4 |
+| + `/api/status` @ 1 Hz | 8.9 | 4.7 |
+| + `/ws/dem` | 9.7 | 4.6 |
+| + `/ws/map` | 15.9 | 6.6 |
+| + `/ws/points` | **101.2** | **7.2** |
+
+1. `/ws/points` **busy-wait** — `FrameHub.wait_for_frame` skipped its condition
+   wait whenever a frame was already held (always true after the first frame),
+   so the thread spun ~90 ms out of every 100 ms. One core per connected
+   browser; this is the real explanation of the old "flask 20.6 %".
+2. `/api/status` **17.5 ms** — 15.5 ms of it was two `/proc` scans per request
+   (582 `open()` calls for `rviz` + `cloudflared`). One cached scan (2 s TTL)
+   now serves all; **2.1 ms**.
+3. Event logs were **unbounded** (`event_log_size` accepted, never used): every
+   tile/patch payload stayed alive for the session (~30,000 events on a 967 s
+   replay). Now `deque(maxlen=…)` (map 512, DSM 64) with snapshot resync.
+4. `/ws/map` snapshot **re-packed the whole map** per connect/resync:
+   **0.1 ms instead of 27.2 ms**, no second 31.5 MB copy (2 M-point map).
+5. GeoTIFF was written **under the grid lock**; the copy stays under the lock,
+   encode+write moved outside (`dsm_export_arrays` / `write_dsm_geotiff(arrays=)`).
+
+Deliberately unchanged: DSM tab renders at display rate while active (browser,
+no polling, dirty-block rebuilds only); one `/ws/map` message per tile event (a
+batching protocol change was not justified).
+
+## E. D — pipeline audit (DSM-only)
+
+Flow confirmed: Livox → driver (`xfer_format=0`) → pre-serialized CustomMsg
+converter → FAST-LIO2 → `slam_web_bridge` (`VoxelIndex`, 20 m tiles) →
+`map_ingest` → `map_hub` → `dem_service` (corridor → 0.3 m noise → rank-3/cell →
+median-of-3 grid → LVD1) → `dem_hub` → GeoTIFF + `/ws/dem`.
+
+* No PDAL/SMRF/ground-classification/halo/`ground_points.pcd` references left in
+  code; `pdal` is not imported anywhere. Remaining matches are prose or the
+  `~/pdal_dem/...` workspace path.
+* No duplicate conversions or redundant disk I/O (one GeoTIFF + one meta per
+  `--export-interval`; exports also over HTTP).
+* Buffers bounded: last frame, map `max_points`/`max_tiles`/event log, DSM
+  buffer (20k or 2 s), exporter 4 M voxel cap, 200-sample latency deques.
+* Pre-existing, not fixed: `/api/map/export.pcd` takes `POINTS` from `stats()`
+  and then streams, so exporting mid-run can give a header one or two tiles
+  larger than the body. Export from a finished run.
+* `MapIngestServer` clears the socket timeout after HELLO; a peer that dies
+  without closing holds a blocked thread until the socket errors.
+
+## F. The "spinning command"
+
+`scripts/start_live.sh` parked in `while :; do sleep 3600; done` when a Livox
+driver was already publishing: a second `start_live.sh` / `start_all.sh --live`
+printed one line and never returned, while `start_all.sh`'s `kill -0` check made
+it look healthy. It now exits 0 (`nothing to start (rc 0)`) and `start_all.sh`
+distinguishes rc 0 ("reusing the driver") from a real failure.
+
+Also: `start_all.sh` now **refuses to start** when port 5000/8766/8765 is in use
+(previously the new backend died on bind while the readiness probe answered from
+the *old* dashboard, so the script reported success); `start_slam.sh --check`
+resolves and exits without launching a persistent `roslaunch`; `start_dem.sh`
+honours `DSM_RESOLUTION`, `DSM_FLUSH_S`, `DSM_CORRIDOR_M`.
+
+## G. Files modified
+
+`webapp/frame_hub.py`, `webapp/map_hub.py`, `webapp/dem_hub.py`,
+`webapp/protocol.py`, `webapp/dem_service.py`, `tools/eval_dsm.py`,
+`tests/test_eval_dsm.py`, `scripts/start_live.sh`, `scripts/start_all.sh`,
+`scripts/start_slam.sh`, `scripts/start_dem.sh`, `README.md`, `AGENTS.md`,
+`claude_answers.md`. (Plus the pre-existing FAST_LIO submodule `CMakeLists.txt`
+modification, untouched.)
+
+## H. Tests and checks actually run
+
+* `python3 -m unittest tests.test_dsm tests.test_slam_voxel tests.test_eval_dsm`
+  → **50 OK** (25 + 9 + 16; was 44 before the six new metric/determinism tests).
+* `python2 tests/test_loop_closure.py` → OK.
+* `python2 tests/test_converter.py` (ROS + `~/pdal_dem/fastlio_ws`) → 6/6 OK.
+* `py_compile` on all webapp/tools/tests modules; `bash -n` on the four scripts;
+  `start_slam.sh --check` / `--help` exercised.
+* Live functional checks (not compile-only): `/ws/map` snapshot reconstructs
+  `map.points` exactly (194,000/194,000, 3/3 tiles); `/api/map/export.pcd`
+  header == body == 158,000 points with no traceback; `/api/status`
+  2.0–2.2 ms/call with a live grid; GeoTIFF written and read back (148×190
+  Float32, tags intact, 13,073 valid cells), no `geotiff_error`.
+* DSM A/B re-run on the Gate A map → `~/lidar_dem_diagnostics/gateA_dsm_run3/`.
+
+## I. Pending / limitations
+
+1. **A fresh Gate A replay with today's binary was NOT run** — the new dataset
+   transfer was in flight. Throughput/drift figures remain the run2 replay; the
+   CPU figures come from the protocol harness (real backend, real worker,
+   synthetic input at live rates). Marked pending.
+2. Far field beyond 37 m stays unmapped by design (corridor). A final
+   trajectory-aware second pass would be needed to widen it.
+3. Canopy-dominated walks give small ground-like samples (138/1,062 here) —
+   always report the count with the P90.
+4. `/api/map/export.pcd` header/body race (pre-existing).
+5. Still open from 2026-12-09: live `builtin` tornado reproduction, native
+   `livox_ros_driver2` CustomMsg migration.
+
+## J. Deferred to the Nano
+
+Parity measurement of the new CPU/status numbers on aarch64 (`~/mx_ws`,
+`livox_ros_driver2`, `OPENBLAS_CORETYPE=ARMV8`, venv `~/venvs/mx`), any Nano
+config/launch/deployment change, and re-validation there of the `/proc` scan
+cost, the 2 s process-cache TTL, `deque(maxlen=512)` sizing and the DSM flush
+rate on 4 ARM cores. No Nano deployment or testing was started.

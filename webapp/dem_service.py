@@ -476,14 +476,41 @@ def _geokey_directory():
     return keys
 
 
-def write_dsm_geotiff(path, grid, nodata=NODATA):
+def dsm_export_arrays(grid, nodata=NODATA):
+    """Snapshot the raster + georeferencing, ready for a lock-free write.
+
+    Must be called while the caller holds the grid lock (``publish_slice``
+    reads ``values``/``hits``).  The copy is the only part that needs the lock:
+    the TIFF encoding and the disk write happen afterwards in
+    ``write_dsm_geotiff``, so a big export cannot stall the DSM worker.
+    """
+    height, width = grid.values.shape
+    if height == 0 or width == 0:
+        return None
+    resolution = grid.resolution
+    # TIFF row 0 is the northern edge; the SLAM grid row 0 is the southern one.
+    raster = grid.publish_slice(0, 0, width, height)[::-1, :]
+    raster = np.where(np.isfinite(raster), raster, np.float32(nodata))
+    raster = np.ascontiguousarray(raster, dtype="<f4")
+    return {
+        "raster": raster,
+        "resolution": resolution,
+        "origin_x": grid.origin_x,
+        "origin_y": grid.origin_y,
+        "height": height,
+    }
+
+
+def write_dsm_geotiff(path, grid=None, nodata=NODATA, arrays=None):
     """Write the DSM raster as a georeferenced Float32 GeoTIFF.
 
     Uses ``tifffile`` (pinned in ``requirements.txt``; 2020.9.3 is the last
     release that still supports the dashboard's Python 3.6) with explicit
-    GeoTIFF tags instead of a hand-rolled TIFF writer.  The grid is flipped
-    vertically because TIFF row 0 is the northern edge while the SLAM grid
-    row 0 is the southern edge.
+    GeoTIFF tags instead of a hand-rolled TIFF writer.
+
+    Pass either a ``grid`` (the export is snapshotted here) or a pre-built
+    ``arrays`` dict from ``dsm_export_arrays`` when the caller already copied
+    the raster under the grid lock.
 
     Raises instead of returning a silent ``False`` when the writer is missing
     or fails, so the caller can surface the error in the DSM status.
@@ -494,16 +521,17 @@ def write_dsm_geotiff(path, grid, nodata=NODATA):
         raise RuntimeError(
             "tifffile is required for GeoTIFF export (pip install "
             "tifffile==2020.9.3): %s" % exc)
-    height, width = grid.values.shape
-    if height == 0 or width == 0:
+    if arrays is None:
+        if grid is None:
+            raise ValueError("write_dsm_geotiff needs a grid or arrays")
+        arrays = dsm_export_arrays(grid, nodata)
+    if arrays is None:
         return False
-    resolution = grid.resolution
-    raster = grid.publish_slice(0, 0, width, height)[::-1, :]
-    raster = np.where(np.isfinite(raster), raster, np.float32(nodata))
-    raster = np.ascontiguousarray(raster, dtype="<f4")
-
-    x0 = grid.origin_x
-    y0 = grid.origin_y
+    raster = arrays["raster"]
+    resolution = arrays["resolution"]
+    x0 = arrays["origin_x"]
+    y0 = arrays["origin_y"]
+    height = arrays["height"]
     # PixelIsArea: the tiepoint sits on the outer corner of the first pixel,
     # and TIFF row 0 is the northern edge of the grid.
     tie_lat = y0 + height * resolution
@@ -965,8 +993,11 @@ class DemService(object):
         if empty:
             return
         try:
+            # Copy under the lock, encode/write outside it: a large export must
+            # not block the DSM worker's aggregate() or the broadcast loop.
             with self.lock:
-                write_dsm_geotiff(raster_path, grid)
+                arrays = dsm_export_arrays(grid)
+            write_dsm_geotiff(raster_path, arrays=arrays)
             meta["geotiff"] = raster_path
             meta["geotiff_error"] = None
             self.geotiff_error = None

@@ -283,9 +283,16 @@ fi
 
 # Reuse a driver that is already up instead of registering a second node with
 # the same name (ROS would shut the first one down).
+#
+# This used to park the script in `while :; do sleep 3600; done` so that a
+# parent `start_all.sh` kept a live child.  The side effect was a process that
+# never returned and looked like a hang: running `start_live.sh` (or
+# `start_all.sh --live`) a second time printed one line and then spun forever.
+# Exit cleanly instead; start_all.sh treats rc 0 as "driver already up".
 if rosnode list 2>/dev/null | grep -qx "/livox_lidar_publisher2"; then
   echo "[live] Livox driver already running; reusing /livox/lidar and /livox/imu"
-  while :; do sleep 3600; done
+  echo "[live] nothing to start (rc 0)"
+  exit 0
 fi
 
 echo "[live] interface $IFACE, host $LIVOX_HOST_IP, LiDAR $LIVOX_IP"

@@ -57,6 +57,8 @@ DEM_FULL = 2
 DEM_RESET = 3
 
 MAP_TILE_HEADER = struct.Struct("<iiiI")       # tx, ty, tz, count
+# Envelope + per-message header in front of a TILE_ADD point payload.
+MAP_TILE_HEADER_BYTES = ENVELOPE.size + MAP_TILE_HEADER.size
 MAP_TRAJ_HEADER = struct.Struct("<II")         # start index, count
 MAP_POSE_STRUCT = struct.Struct("<8d")         # stamp + xyz + quaternion
 DEM_HEADER = struct.Struct("<dd f IIIIII f")   # fixed part of PATCH/FULL

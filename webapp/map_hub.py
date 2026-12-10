@@ -18,11 +18,15 @@ import protocol
 
 class MapHub(object):
     def __init__(self, max_points=6000000, max_tiles=20000,
-                 event_log_size=4096):
+                 event_log_size=512):
         self._cond = threading.Condition()
         self.max_points = int(max_points)
         self.max_tiles = int(max_tiles)
-        self._tiles = {}            # (tx,ty,tz) -> {"chunks": [bytes], "count": n}
+        # (tx,ty,tz) -> {"messages": [encoded tile messages], "count": n}.  The
+        # messages are encoded once on ingest: the browser snapshot used to
+        # re-pack every chunk (a full 32 MB copy for a 2 M-point map) on each
+        # connect and each resync.
+        self._tiles = {}
         self._points = 0
         self._dropped_points = 0
         self._trajectory = []       # list of packed (f64 x,y,z) chunks
@@ -32,7 +36,11 @@ class MapHub(object):
         self._pose = None           # encoded pose message
         self._pose_values = None
         self._pose_at = 0.0
-        self._events = collections.deque()
+        # Bounded: a replay of the full 967 s bag produces ~30,000 tile events,
+        # and an unbounded log kept every one of them (with its payload) alive
+        # for the whole session.  A client that falls behind this window is
+        # resynchronised from a snapshot instead.
+        self._events = collections.deque(maxlen=max(16, int(event_log_size)))
         self._event_seq = 0
         self._reset_count = 0
         self._slam_connected = False
@@ -51,16 +59,17 @@ class MapHub(object):
                 if len(self._tiles) >= self.max_tiles:
                     self._dropped_points += count
                     return False
-                tile = {"chunks": [], "count": 0}
+                tile = {"messages": [], "count": 0}
                 self._tiles[key] = tile
             if self._points + count > self.max_points:
                 self._dropped_points += count
                 return False
-            tile["chunks"].append(points_bytes)
+            message = protocol.map_tile(tx, ty, tz, points_bytes)
+            tile["messages"].append(message)
             tile["count"] += count
             self._points += count
             self._updated_at = time.time()
-            self._record(protocol.map_tile(tx, ty, tz, points_bytes))
+            self._record(message)
             return True
 
     def append_trajectory(self, start_index, count, xyz_bytes):
@@ -147,9 +156,8 @@ class MapHub(object):
         """
         with self._cond:
             messages = [protocol.map_reset()]
-            for (tx, ty, tz), tile in self._tiles.items():
-                for chunk in tile["chunks"]:
-                    messages.append(protocol.map_tile(tx, ty, tz, chunk))
+            for tile in self._tiles.values():
+                messages.extend(tile["messages"])
             messages.extend(self._trajectory_messages())
             if self._pose is not None:
                 messages.append(self._pose)
@@ -172,11 +180,19 @@ class MapHub(object):
 
     # -- status / export ------------------------------------------------
     def iter_tile_point_bytes(self):
+        """Yield only the point payload of every stored tile message.
+
+        A ``bytes`` slice is required: the WSGI server rejects ``memoryview``
+        ("applications must write bytes").  The slice copies, exactly as the
+        previous separate-chunk storage did, so exports cost the same; only
+        the per-connect snapshot stopped re-packing the whole map.
+        """
         with self._cond:
-            chunks = [chunk for tile in self._tiles.values()
-                      for chunk in tile["chunks"]]
-        for chunk in chunks:
-            yield chunk
+            messages = [message for tile in self._tiles.values()
+                        for message in tile["messages"]]
+        offset = protocol.MAP_TILE_HEADER_BYTES
+        for message in messages:
+            yield message[offset:]
 
     def iter_trajectory_xyz(self):
         """Yield ``(x, y, z)`` for every accumulated trajectory point."""

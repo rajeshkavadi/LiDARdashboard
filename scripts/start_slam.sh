@@ -31,6 +31,22 @@ set -e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$HERE"
 
+# --check resolves the backend (workspace, message package, binary) and exits
+# without launching anything.  Without it, every "is FAST-LIO2 wired up?"
+# question started a persistent roslaunch and left the dashboard attached to a
+# second SLAM node.
+CHECK_ONLY=0
+for _arg in "$@"; do
+  case "$_arg" in
+    --check|--dry-run) CHECK_ONLY=1 ;;
+    -h|--help)
+      sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      echo "usage: $0 [--check]   (env: SLAM_BACKEND, FASTLIO_WS, LIDAR_TOPIC, LOOP_CLOSURE)" >&2
+      exit 0
+      ;;
+  esac
+done
+
 # Jetson Nano: OpenBLAS otherwise guesses the wrong ARM core and Python dies
 # with SIGILL. Only set it on ARMv8 so x86 hosts are untouched.
 case "$(uname -m 2>/dev/null)" in
@@ -121,6 +137,11 @@ if [ "$BACKEND" = "fastlio2" ]; then
   fi
   echo "[slam] backend: FAST-LIO2 (workspace: $FASTLIO_WORKSPACE)"
   echo "[slam] FAST-LIO2 message package: $FASTLIO_MSG_PKG"
+  if [ "$CHECK_ONLY" = 1 ]; then
+    echo "[slam] --check: binary $FASTLIO_WORKSPACE/devel/lib/fast_lio/fastlio_mapping"
+    echo "[slam] --check: launch lidar_slam_bridge mid360_slam_web.launch (not started)"
+    exit 0
+  fi
   # shellcheck disable=SC1090
   source "$FASTLIO_WORKSPACE/devel/setup.bash"
   # A catkin setup.bash rebuilds ROS_PACKAGE_PATH from its own workspace, so put
@@ -144,6 +165,10 @@ fi
 
 if [ "$BACKEND" = "builtin" ]; then
   echo "[slam] backend: built-in ICP odometry (no FAST-LIO2, no build)"
+  if [ "$CHECK_ONLY" = 1 ]; then
+    echo "[slam] --check: python-scipy present, exporter would listen on ${MAP_PORT} (nothing started)"
+    exit 0
+  fi
   rosrun lidar_slam_bridge lidar_odometry.py \
     _lidar_topic:="${LIDAR_TOPIC:-}" \
     _imu_topic:="${IMU_TOPIC:-}" \
@@ -152,6 +177,10 @@ if [ "$BACKEND" = "builtin" ]; then
   sleep 1
 else
   echo "[slam] backend: external SLAM node (expects /Odometry + registered cloud)"
+  if [ "$CHECK_ONLY" = 1 ]; then
+    echo "[slam] --check: exporter would listen on ${MAP_PORT} (nothing started)"
+    exit 0
+  fi
 fi
 
 echo "[slam] starting exporter -> tcp://127.0.0.1:${MAP_PORT}"

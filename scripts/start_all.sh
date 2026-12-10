@@ -4,8 +4,8 @@
 #   ROS master (roscore, reused when one is already running)
 #   Flux/WebSocket dashboard + Cloudflare tunnel  (python3, port 5000)
 #   live point-cloud bridge                       (ROS python2, tcp 8765)
-#   SLAM (built-in ICP odometry + exporter)       (ROS python2, tcp 8766)
-#   incremental DEM worker                        (python3, PDAL)
+#   SLAM (FAST-LIO2 or built-in ICP + exporter)    (ROS python2, tcp 8766)
+#   incremental DSM worker                        (python3, NumPy only)
 #
 # Nothing is built and nothing is downloaded: if ROS Melodic and Python 3 are
 # installed, this works on a fresh Ubuntu 18.04 machine.
@@ -221,6 +221,28 @@ fi
 
 PIDS=()
 BAG_PID=""
+
+# Refuse to attach to a stack that is already running.  The backend is the only
+# process that binds the web port and both ingest ports, so if any of them is
+# busy the new backend dies on bind while the readiness probe below answers
+# from the *old* server -- the script then reports success and keeps feeding
+# nothing.  Failing here is what makes a restart predictable.
+port_in_use() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1
+}
+check_port() {
+  local name="$1" port="$2" var="$3"
+  if port_in_use "$port"; then
+    echo "[start_all] ERROR: port $port ($name) is already in use, so another" >&2
+    echo "[start_all]        dashboard/SLAM stack is probably still running." >&2
+    echo "[start_all]        stop it first (Ctrl+C in its terminal, or find it with" >&2
+    echo "[start_all]        'ss -ltnp | grep :$port'), or use ${var}=<other port>." >&2
+    exit 1
+  fi
+}
+check_port "dashboard" "${LIDAR_WEB_PORT:-5000}" "LIDAR_WEB_PORT"
+check_port "SLAM map ingest" "${LIDAR_MAP_PORT:-8766}" "LIDAR_MAP_PORT"
+check_port "live bridge ingest" "${LIDAR_INGEST_PORT:-8765}" "LIDAR_INGEST_PORT"
 # Stop a process and everything it spawned.  roslaunch is the parent of the
 # actual ROS nodes, so killing only roslaunch can leave a driver/odometry node
 # behind and holding the ROS master or a sensor socket.
@@ -325,8 +347,16 @@ if [ "$LIVE" = "1" ]; then
   PIDS+=("$LIVE_PID")
   sleep 2
   if ! kill -0 "$LIVE_PID" 2>/dev/null; then
-    echo "[start_all] ERROR: the Livox driver failed to start; see the [live] messages above" >&2
-    exit 1
+    # start_live.sh exits 0 when a Livox driver is already publishing (it used
+    # to park in `sleep 3600` forever, which looked like a hang).  Only a
+    # non-zero status means the driver really failed.
+    LIVE_RC=0
+    wait "$LIVE_PID" || LIVE_RC=$?
+    if [ "$LIVE_RC" != 0 ]; then
+      echo "[start_all] ERROR: the Livox driver failed to start (rc $LIVE_RC); see the [live] messages above" >&2
+      exit 1
+    fi
+    echo "[start_all] reusing the Livox driver that is already running"
   fi
 fi
 

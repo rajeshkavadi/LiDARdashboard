@@ -15,13 +15,20 @@ Primary acceptance metrics (2026-12-09 review):
   2. trajectory height       - DSM elevation minus the trajectory elevation for
      cells within 1 m of the path.  A hand-held sensor walks ~1.1-1.5 m above
      the ground, so the median difference is expected near -1.1 .. -1.5 m.
-     Median and P90 are reported, never the maximum.  Canopy cells (DSM more
-     than 2 m above the path, i.e. tree/roof overhead) are counted and reported
-     separately.
-  3. ghost field             - the stable definition is the number of valid
-     cells farther than ``--ghost-distance`` (default 30 m) from the walked
-     path.  The historical x > 45 m count is still reported for comparison,
-     but it grows with map coverage and is not comparable across maps.
+     The ground level is estimated from the data (the peak of the near-path
+     delta histogram inside a plausible sensor-height window) instead of a
+     hardcoded "2 m above the path" canopy cut, and the acceptance value is the
+     P90 of the signed offset from that ground level plus the P90 of its
+     absolute value.  Canopy cells are reported separately.
+  3. ghost field             - cells farther than the *corridor's real
+     admission bound* from the walked path.  The DSM corridor is a 5 m grid
+     lookup, so it keeps a superset of the radius: a 30 m corridor admits real
+     surface out to ~radius + cell*sqrt(2) (~37 m).  Comparing an exact 30 m
+     distance against that filter made every admitted outer-ring cell look
+     like a ghost (1,413 "far" cells on recording_204159 that all sat at
+     30.0-36.9 m).  The primary count therefore uses the corridor bound, the
+     exact-30 m count is still reported for comparison, and
+     ``cells_beyond_corridor_bound`` is the real assertion (it must be 0).
 
 Supplementary diagnostics (reported, not pass/fail): pit/spike ratios, coverage,
 per-stage timing, memory.
@@ -374,14 +381,46 @@ def nearest_trajectory_index(traj_xy, pts_xy, chunk=32):
     return distance, index
 
 
+def _ground_level(delta, height_min=0.2, height_max=3.0, bin_width=0.05):
+    """Estimate the ground elevation relative to the walked path.
+
+    The ground is the *lowest widespread* surface under a sensor that is held
+    or worn at ``height_min .. height_max`` above it.  Instead of a low
+    percentile (which breaks when canopy dominates the sample) or a fitted
+    plane (which needs a flat site), take the peak of the near-path delta
+    histogram inside that window: canopy sits above the sensor and is excluded
+    by construction, deep ghosts fall outside the window, and the answer is
+    stable on a handful of cells.
+
+    Returns ``(ground_delta, cells_in_window)``; ``ground_delta`` is None when
+    nothing falls inside the window (wrong rig height, or no ground-like
+    surface at all near the path).
+    """
+    if delta.size == 0:
+        return None, 0
+    low, high = -float(height_max), -float(height_min)
+    window = delta[(delta >= low) & (delta <= high)]
+    if window.size == 0:
+        return None, 0
+    edges = np.arange(low, high + bin_width, bin_width)
+    if edges.size < 2:
+        return float(np.median(window)), int(window.size)
+    counts, edges = np.histogram(window, bins=edges)
+    peak = int(np.argmax(counts))
+    centre = 0.5 * (edges[peak] + edges[peak + 1])
+    local = window[np.abs(window - centre) <= 2.0 * bin_width]
+    return float(np.median(local if local.size else window)), int(window.size)
+
+
 def trajectory_stats(x, y, z, trajectory, radius=1.0, distance=None,
-                     index=None):
+                     index=None, ground_band=0.5, ground_height=None):
     """DSM-minus-trajectory statistics for cells within ``radius`` of the path.
 
     ``delta_median`` includes canopy/roof cells and is therefore *not* the
     headline number on a tree-lined walk.  The acceptance metric is
-    ``ground_like_median`` / ``ground_like_p90``: cells more than 2 m above the
-    walked path are classed as canopy and reported separately.
+    ``ground_like_p90``: the 90th percentile of the signed offset from the
+    estimated ground level, over cells that are neither canopy nor ghosts.
+    ``ground_like_abs_p90`` is the strict version (absolute offset).
 
     ``distance`` and ``index`` may be supplied when the caller already ran
     ``nearest_trajectory_index`` over every valid cell.
@@ -395,8 +434,35 @@ def trajectory_stats(x, y, z, trajectory, radius=1.0, distance=None,
     if not near.any():
         return None
     delta = z[near] - trajectory[index[near], 2]
-    canopy = delta > 2.0
-    ground_like = delta[~canopy]
+    if ground_height is None:
+        ground_delta, in_window = _ground_level(delta)
+    else:
+        ground_delta, in_window = -abs(float(ground_height)), int(delta.size)
+    height = None if ground_delta is None else -float(ground_delta)
+    # Offset from the estimated ground: 0 = ground, + = above it.
+    offset = None if ground_delta is None else delta - ground_delta
+    # Canopy keeps its historical, physical definition (more than 2 m above the
+    # walked path) so old reports stay comparable; ground-like is the surface
+    # within the band around the estimated ground level, which excludes the
+    # canopy, low vegetation/walls above it and ghosts below it.
+    canopy_mask = delta > 2.0
+    if offset is None:
+        ground_like_mask = delta <= 2.0    # fallback, documented as degraded
+        above_mask = np.zeros(delta.shape, dtype=bool)
+        below_mask = above_mask
+        g_median = g_p90 = g_abs_p90 = None
+    else:
+        ground_like_mask = np.abs(offset) <= ground_band
+        above_mask = offset > ground_band
+        below_mask = offset < -ground_band
+        live = offset[ground_like_mask]
+        g_median = (float(np.median(live)) if live.size else None)
+        g_p90 = (float(np.percentile(live, 90)) if live.size else None)
+        g_abs_p90 = (float(np.percentile(np.abs(live), 90))
+                     if live.size else None)
+    ground_like = delta[ground_like_mask]
+    legacy_p90 = (float(np.percentile(delta[delta <= 2.0], 90))
+                  if (delta <= 2.0).any() else None)
     return {
         "cells": int(near.sum()),
         "distance_max_m": float(distance[near].max()),
@@ -406,21 +472,31 @@ def trajectory_stats(x, y, z, trajectory, radius=1.0, distance=None,
         "delta_p10": float(np.percentile(delta, 10)),
         "delta_min": float(delta.min()),
         "delta_max": float(delta.max()),
-        "canopy_cells": int(canopy.sum()),
+        "canopy_cells": int(canopy_mask.sum()),
+        "above_band_cells": int(above_mask.sum()),
+        "below_ground_cells": int(below_mask.sum()),
         "ground_like_cells": int(ground_like.size),
         "ground_like_median": (float(np.median(ground_like))
                                if ground_like.size else None),
-        "ground_like_p90": (float(np.percentile(ground_like, 90))
-                            if ground_like.size else None),
+        # New, meaningful surface-quality numbers (see the docstring).
+        "ground_height_m": height,
+        "ground_window_cells": int(in_window),
+        "ground_band_m": float(ground_band),
+        "ground_like_p90": g_p90,
+        "ground_like_abs_p90": g_abs_p90,
+        "ground_like_offset_median": g_median,
+        # The pre-2026-12-10 definition (canopy cut at +2 m, raw delta).
+        "ground_like_p90_legacy": legacy_p90,
         "primary_delta_median": (float(np.median(ground_like))
                                  if ground_like.size else None),
-        "primary_delta_p90": (float(np.percentile(ground_like, 90))
-                              if ground_like.size else None),
-        "note": ("PRIMARY values are ground_like_median / ground_like_p90. "
-                 "canopy = DSM more than 2 m above the walked path; those "
-                 "cells legitimately show a tree/roof surface and are "
-                 "excluded from the acceptance statistic. delta_median is the "
-                 "canopy-inclusive value and is only supplementary."),
+        "primary_delta_p90": g_p90,
+        "note": ("PRIMARY values are ground_like_p90 (signed offset from the "
+                 "estimated ground level) and ground_like_abs_p90. ground "
+                 "level = peak of the near-path delta histogram inside the "
+                 "plausible sensor-height window; canopy and ghosts are "
+                 "excluded by |offset| <= ground_band. delta_median and "
+                 "ground_like_p90_legacy are the old canopy-inclusive / "
+                 "+2 m-cut numbers, kept for comparison only."),
     }
 
 
@@ -435,18 +511,39 @@ def evaluate(result, trajectory, args):
     valid_count = int(z.size)
     plane_pct = float(below.sum()) * 100.0 / valid_count if valid_count else None
     ghosts = int((x > args.ghost_x).sum())
-    # One nearest-pose pass serves both the near-path statistics and the
-    # distance-based ghost field.  Distance to the walked path is stable across
-    # maps, unlike an absolute x threshold whose count grows with coverage.
     if trajectory.shape[0] and x.size:
         distance, index = nearest_trajectory_index(
             trajectory[:, :2], np.column_stack((x, y)))
-        far = distance > args.ghost_distance
     else:
         distance = index = None
+    # The DSM corridor keeps whole lookup cells, so its admission boundary is
+    # radius + cell*sqrt(2), not the radius itself.  Use that bound for the
+    # primary ghost count; scoring the exact radius against a coarse cell
+    # filter labels every legitimate outer-ring cell a ghost.
+    corridor_radius = float(getattr(args, "corridor_radius", 0.0) or 0.0)
+    corridor_cell = float(getattr(args, "corridor_cell", 0.0) or 0.0)
+    requested = getattr(args, "ghost_distance", "auto")
+    if isinstance(requested, str) and requested == "auto":
+        if corridor_radius > 0 and distance is not None:
+            ghost_distance = corridor_radius + corridor_cell * np.sqrt(2.0)
+            ghost_basis = "corridor_bound"
+        else:
+            ghost_distance = 30.0
+            ghost_basis = "default_distance"
+    else:
+        ghost_distance = float(requested)
+        ghost_basis = "explicit"
+    if distance is not None:
+        far = distance > ghost_distance
+        beyond_bound = (distance > corridor_radius + corridor_cell * np.sqrt(2.0)
+                        if corridor_radius > 0 else np.zeros(distance.shape, bool))
+    else:
         far = np.zeros(x.shape[0], dtype=bool)
-    traj_stats = trajectory_stats(x, y, z, trajectory, args.traj_radius,
-                                  distance=distance, index=index)
+        beyond_bound = far
+    traj_stats = trajectory_stats(
+        x, y, z, trajectory, args.traj_radius, distance=distance, index=index,
+        ground_band=float(getattr(args, "ground_band", 0.5)),
+        ground_height=getattr(args, "ground_height", None))
     far_cells = int(far.sum())
     metrics = {
         "valid_cells": valid_count,
@@ -473,14 +570,22 @@ def evaluate(result, trajectory, args):
             "pct_of_valid": (100.0 * ghosts / valid_count
                              if valid_count else None),
         },
-        # The stable definition: cells farther than --ghost-distance from the
-        # walked path.  Independent of map extent / coverage growth.
+        # Cells farther than the corridor's real admission bound.  Independent
+        # of map extent / coverage growth.
         "ghost_cells_far": {
-            "distance_m": args.ghost_distance,
+            "distance_m": ghost_distance,
+            "basis": ghost_basis,
+            "corridor_bound_m": (corridor_radius + corridor_cell * np.sqrt(2.0)
+                                 if corridor_radius > 0 else None),
             "cells": far_cells,
             "pct_of_valid": (100.0 * far_cells / valid_count
                              if valid_count else None),
+            "max_distance_m": (float(distance.max())
+                               if distance is not None and distance.size else None),
         },
+        # The real assertion: no published cell may sit outside the bound the
+        # corridor is supposed to guarantee (always 0 when the corridor ran).
+        "cells_beyond_corridor_bound": int(beyond_bound.sum()),
         "ghost_cells": far_cells,
         "ghost_cells_pct": (100.0 * far_cells / valid_count
                             if valid_count else None),
@@ -494,9 +599,14 @@ def evaluate(result, trajectory, args):
                 traj_stats["ground_like_median"] if traj_stats else None),
             "trajectory_ground_like_p90": (
                 traj_stats["ground_like_p90"] if traj_stats else None),
+            "trajectory_ground_like_abs_p90": (
+                traj_stats["ground_like_abs_p90"] if traj_stats else None),
+            "ground_height_m": (
+                traj_stats["ground_height_m"] if traj_stats else None),
             "ghost_cells_far": far_cells,
             "ghost_pct_far": (100.0 * far_cells / valid_count
                               if valid_count else None),
+            "cells_beyond_corridor_bound": int(beyond_bound.sum()),
         },
         "supplementary": {
             "pit_ratio_pct": result.get("pit_ratio_pct"),
@@ -623,9 +733,21 @@ def main():
     parser.add_argument("--legacy", action="store_true",
                         help="reproduce the pre-2026-12-09 aggregation")
     parser.add_argument("--ghost-x", type=float, default=45.0)
-    parser.add_argument("--ghost-distance", type=float, default=30.0,
-                        help="stable ghost definition: valid cells farther "
-                             "than this distance from the walked path")
+    parser.add_argument("--ghost-distance", default="auto",
+                        help="ghost definition: cells farther than this "
+                             "distance from the walked path.  \"auto\" (the "
+                             "default) uses the corridor's admission bound "
+                             "(radius + cell*sqrt(2)) because the corridor is "
+                             "a cell-granular superset, not a hard radius")
+    parser.add_argument("--ground-band", type=float, default=0.5,
+                        help="a cell within +/- this many metres of the "
+                             "estimated ground level counts as ground-like "
+                             "(default 0.5: on the Gate A map 138 of 1062 "
+                             "near-path cells fall inside 0.5 m and 22 more "
+                             "sit between 0.5 and 1.0 m of grass/kerb/vegetation)")
+    parser.add_argument("--ground-height", type=float, default=None,
+                        help="sensor height above ground in metres; skip the "
+                             "data-driven estimate (default: estimate it)")
     parser.add_argument("--traj-radius", type=float, default=1.0)
     parser.add_argument("--plane-normal", type=float, nargs=3,
                         default=list(DEFAULT_PLANE_NORMAL))

@@ -101,9 +101,16 @@ class FrameHub(object):
         """Block until a frame newer than ``last_seq`` exists.
 
         Returns ``(frame_bytes, seq)`` or ``(None, last_seq)`` on timeout.
+
+        The wait is unconditional while no *newer* frame exists.  An earlier
+        version skipped it whenever ``self._frame`` was set, which is true for
+        every client after its first frame: ``wait_for_frame`` then returned
+        immediately with ``(None, last_seq)`` and the ``/ws/points`` loop spun
+        on the CPU for the rest of every 100 ms scan interval (a connected
+        browser kept one core 100 % busy).
         """
         with self._cond:
-            if self._seq <= last_seq and self._frame is None:
+            if self._seq <= last_seq:
                 self._cond.wait(timeout)
             if self._seq <= last_seq:
                 return None, last_seq
@@ -193,29 +200,65 @@ class FrameHub(object):
             }
 
 
+# Processes the dashboard reports on.  Scanning /proc costs ~7 ms per pass
+# (~290 processes, one open+read each), and /api/status used to do it twice per
+# request, i.e. ~15.5 ms of a 15.8 ms status call.  One scan now serves all
+# names and the result is reused for a short TTL.
+_WATCHED_PROCESSES = ("rviz", "cloudflared", "rosmaster", "roslaunch")
+_PROCESS_SCAN_TTL_S = 2.0
+_process_scan = {"at": -1e9, "running": frozenset()}
+_process_scan_lock = threading.Lock()
+
+
+def _scan_processes(ttl=_PROCESS_SCAN_TTL_S):
+    """Basenames of the watched executables that are currently running."""
+    now = time.time()
+    with _process_scan_lock:
+        if now - _process_scan["at"] < ttl:
+            return _process_scan["running"]
+        wanted = frozenset(n.encode("utf-8") for n in _WATCHED_PROCESSES)
+        found = set()
+        try:
+            pids = os.listdir("/proc")
+        except OSError:
+            pids = []
+        for pid in pids:
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as handle:
+                    cmdline = handle.read()
+            except (IOError, OSError):
+                continue
+            for token in cmdline.split(b"\x00"):
+                if not token:
+                    continue
+                base = token.rsplit(b"/", 1)[-1]
+                if base in wanted:
+                    found.add(base.decode("utf-8", "replace"))
+            if len(found) == len(_WATCHED_PROCESSES):
+                break
+        _process_scan["at"] = now
+        _process_scan["running"] = frozenset(found)
+        return _process_scan["running"]
+
+
 def process_running(name):
     """Best-effort process check via /proc (Linux, no psutil dependency).
 
     Only the executable basename is compared, so a directory such as
     ``/home/user/rviz_web_app`` cannot be mistaken for a running ``rviz``.
+    Results come from a single cached scan (``_scan_processes``); call
+    ``invalidate_process_cache()`` when a process that matters is started or
+    stopped and the next status must be exact.
     """
-    try:
-        pids = os.listdir("/proc")
-    except OSError:
-        return False
-    needle = name.encode("utf-8", "ignore")
-    for pid in pids:
-        if not pid.isdigit():
-            continue
-        try:
-            with open("/proc/%s/cmdline" % pid, "rb") as handle:
-                cmdline = handle.read()
-        except (IOError, OSError):
-            continue
-        for token in cmdline.split(b"\x00"):
-            if token and os.path.basename(token) == needle:
-                return True
-    return False
+    return name in _scan_processes()
+
+
+def invalidate_process_cache():
+    """Force the next ``process_running`` call to rescan /proc."""
+    with _process_scan_lock:
+        _process_scan["at"] = -1e9
 
 
 _QUICK_TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")

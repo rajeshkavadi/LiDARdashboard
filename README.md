@@ -202,8 +202,23 @@ SLAM_BACKEND=external SLAM_NAME=fast-lio2 ./scripts/start_slam.sh   # exporter a
 
 Useful environment variables: `NO_TUNNEL`, `NO_DEM`, `NO_SLAM`, `NO_BRIDGE`,
 `FASTLIO_WS`, `LIDAR_TOPIC`, `LOOP_CLOSURE=1`, `LIDAR_DEM_DIR`,
-`BAG_LOOP=--loop`, `LIVOX_IP`, `LIVOX_HOST_CIDR`, `LIVOX_IFACE`.
+`DSM_RESOLUTION`, `DSM_FLUSH_S`, `DSM_CORRIDOR_M`, `BAG_LOOP=--loop`,
+`LIVOX_IP`, `LIVOX_HOST_CIDR`, `LIVOX_IFACE`.
 `./scripts/start_all.sh --help` lists the rest.
+
+Checking a configuration without starting anything:
+
+```bash
+SLAM_BACKEND=fastlio2 ./scripts/start_slam.sh --check   # workspace + binary + launch
+./scripts/start_live.sh --dry-run                       # NIC/config/launch plan
+```
+
+`start_slam.sh --check` exists because every "is FAST-LIO2 wired up?" question
+used to start a persistent `roslaunch` and leave a second SLAM node on the
+network. `start_all.sh` refuses to start if port 5000, 8766 or 8765 is already
+in use, so a restart can never silently attach the new components to an old
+backend. `start_live.sh` exits 0 when a Livox driver is already publishing
+instead of parking in a loop forever.
 
 ---
 
@@ -225,7 +240,12 @@ Useful environment variables: `NO_TUNNEL`, `NO_DEM`, `NO_SLAM`, `NO_BRIDGE`,
 
 Per batch (flushed at 20,000 points or 2 s):
 
-1. **trajectory corridor** — 30 m around the walked path (5 m lookup grid);
+1. **trajectory corridor** — 30 m around the walked path (5 m lookup grid).
+   The grid makes this a *conservative superset*: a whole 5 m cell is kept when
+   its near edge is inside the radius, so real surface out to
+   `radius + cell·√2` (~37 m for the defaults) is admitted. That is intended —
+   it never drops valid surface — and the DSM evaluator's ghost metric measures
+   against exactly that bound (see §10);
 2. **voxel noise filter** — a point survives if its 0.3 m 3×3×3 voxel
    neighbourhood holds ≥3 occupied voxels;
 3. **robust batch elevation** — the 3rd-highest z per 0.5 m cell *within the
@@ -284,6 +304,39 @@ views, `zoom` in TOP, OrbitControls in FREE VIEW. The DSM tab shows the height
 map from `/ws/dem` and skips quads whose corner difference exceeds
 `maxStep` (1.5 m) so a no-data edge cannot stretch into a spike.
 
+### 9.1 Serving cost (measured)
+
+The backend is IO-bound, not CPU-bound: on a 4-core laptop, with the real
+protocols fed at live rates (19,968-point scans at 10 Hz, 2,000 map points/s,
+the real DSM worker running), the Flask process used **7.2 % of one core with
+all three WebSockets and the 1 Hz status poll connected**. Per endpoint
+(cumulative, % of one core):
+
+| Consumer added | before | after |
+| --- | ---: | ---: |
+| ingest only | 4.0 | 3.4 |
+| + `/api/status` @ 1 Hz | 8.9 | 4.7 |
+| + `/ws/dem` | 9.7 | 4.6 |
+| + `/ws/map` | 15.9 | 6.6 |
+| + `/ws/points` | **101.2** | **7.2** |
+
+Two things dominated, both fixed in `webapp/`:
+
+* `/ws/points` busy-waited. `FrameHub.wait_for_frame` skipped its condition
+  wait whenever a frame was already held — true for every client after its
+  first frame — so the socket thread spun for the rest of every 100 ms scan
+  interval. A connected browser kept a whole core busy.
+* `/api/status` took 17.5 ms because `frame_hub` scanned `/proc` twice per
+  request (once for `rviz`, once for `cloudflared`, ~7 ms per scan). One cached
+  scan (2 s TTL) serves all of them; the call is now **2.1 ms**.
+
+Also bounded/cheapened: the map and DSM event logs are now `deque(maxlen=…)`
+(they grew for the whole session before, keeping every payload alive), and a
+`/ws/map` snapshot reuses the already-encoded tile messages instead of re-packing
+the whole map on every connect (**0.1 ms instead of 27 ms** for a 2 M-point
+map), and the GeoTIFF raster is copied under the grid lock but encoded and
+written outside it, so an export cannot stall the DSM worker.
+
 ---
 
 ## 10. Tests, benchmarks and DSM evaluation
@@ -332,6 +385,29 @@ python3 tools/eval_dsm.py map.pcd --trajectory traj.csv --legacy \
 Note `--trajectory` also accepts a FAST-LIO2 `Log/mat_pre.txt`
 (`--trajectory-format matpre`). The default fitted ground plane is the one for
 `recording_204159`; override with `--plane-normal` / `--plane-point`.
+
+What the primary numbers mean:
+
+| Metric | Definition | Pass |
+| --- | --- | --- |
+| `plane.below_1m_pct` | valid cells more than 1 m **below** the fitted ground plane | < 0.5 % |
+| `trajectory.ground_like_p90` | P90 of the signed offset from the **estimated ground level**, over ground-like cells | ≤ 0.3 m |
+| `trajectory.ground_like_abs_p90` | P90 of \|offset\|, same cells | ≤ 0.3 m |
+| `cells_beyond_corridor_bound` | published cells farther than `corridor_radius + corridor_cell·√2` from the path | must be 0 |
+| `ghost_cells_far` | same count using `--ghost-distance` (default `auto` = that bound) | 0 |
+
+The ground level is estimated from the data, not hardcoded: the peak of the
+near-path |DSM − trajectory| histogram inside a plausible sensor-height window
+(0.2–3.0 m). A cell counts as **ground-like** when it is within
+`--ground-band` (default 0.5 m) of that level; canopy (> 2 m above the path),
+low vegetation/walls above the band and ghost surfaces below it are reported
+separately (`canopy_cells`, `above_band_cells`, `below_ground_cells`).
+
+`ghost_cells_far` defaulting to the corridor bound matters: scoring an exact
+30 m distance against a cell-granular 30 m corridor labelled 1,413 real
+surface cells (all at 30.0–36.9 m) as ghosts on `recording_204159`. Pass
+`--ghost-distance 30` to reproduce that number; `--ground-band`,
+`--ground-height` and `--ghost-distance` are the knobs.
 
 ---
 
@@ -507,3 +583,10 @@ failed GeoTIFF write instead of failing silently.
 * `baseline`/`builtin` backend drifts; it exists as a zero-build fallback.
 * The dashboard has no authentication. Bind it to loopback
   (`LIDAR_WEB_HOST=127.0.0.1`) or use a trusted network only.
+* The DSM tab renders at display refresh rate while it is the active tab (the
+  surface itself is only rebuilt for dirty 32×32 blocks). That is browser CPU,
+  not server CPU, and it does not poll.
+* `ghost_cells_far` is a distance-to-path count: it says nothing about whether
+  a cell is geometrically correct, only that it is where the sensor could see
+  it. Use `plane.below_1m_pct` and `ground_like_p90` for surface quality.
+* Absolute DSM accuracy remains unverified (no survey/GNSS reference).

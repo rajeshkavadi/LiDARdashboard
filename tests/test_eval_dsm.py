@@ -92,6 +92,92 @@ class TrajectoryStatsTest(unittest.TestCase):
         self.assertIsNone(eval_dsm.trajectory_stats(
             np.zeros(0), np.zeros(0), np.zeros(0), np.zeros((0, 3))))
 
+    def test_ground_level_ignores_canopy_and_deep_ghosts(self):
+        # 300 cells on the ground at -1.2 m, 100 in the canopy, 20 deep ghosts.
+        delta = np.concatenate((
+            np.full(300, -1.2) + np.linspace(-0.05, 0.05, 300),
+            np.full(100, 8.0),
+            np.full(20, -6.0)))
+        level, in_window = eval_dsm._ground_level(delta)
+        self.assertAlmostEqual(level, -1.2, places=1)
+        self.assertEqual(in_window, 300)
+
+    def test_ground_like_p90_is_the_offset_from_ground(self):
+        trajectory = self._trajectory()
+        rng = np.random.RandomState(3)
+        n = 400
+        x = rng.uniform(0.5, 19.5, n)
+        y = rng.uniform(-0.9, 0.9, n)
+        z = np.concatenate((
+            np.full(300, -1.2) + rng.normal(0.0, 0.03, 300),   # ground
+            np.full(80, 9.0),                                  # canopy
+            np.full(20, -7.0)))                                # ghosts below
+        stats = eval_dsm.trajectory_stats(x, y, z, trajectory, radius=1.0)
+        self.assertAlmostEqual(stats["ground_height_m"], 1.2, places=1)
+        self.assertLess(abs(stats["ground_like_p90"]), 0.15)
+        self.assertLess(abs(stats["ground_like_abs_p90"]), 0.15)
+        self.assertEqual(stats["canopy_cells"], 80)
+        self.assertEqual(stats["below_ground_cells"], 20)
+        self.assertEqual(stats["ground_like_cells"], 300)
+
+    def test_ground_level_reports_none_when_no_ground_is_visible(self):
+        # Everything is canopy: nothing inside the plausible height window.
+        level, in_window = eval_dsm._ground_level(np.full(50, 6.0))
+        self.assertIsNone(level)
+        self.assertEqual(in_window, 0)
+
+
+class GhostMetricTest(unittest.TestCase):
+
+    def _args(self, **kwargs):
+        base = dict(
+            resolution=0.5, corridor_radius=30.0, corridor_cell=5.0,
+            voxel=0.3, min_neighbors=3, cell_rank=3, batch_points=20000,
+            min_cell_hits=1, max_jump=0.0, ghost_x=45.0, traj_radius=1.0,
+            ground_band=1.0, ground_height=None,
+            plane_normal=(0.0, 0.0, 1.0), plane_point=(0.0, 0.0, 0.0))
+        base.update(kwargs)
+        return eval_dsm.argparse.Namespace(**base)
+
+    def test_auto_threshold_is_the_corridor_admission_bound(self):
+        # A 30 m corridor with a 5 m lookup grid admits whole cells whose near
+        # edge is inside the radius, i.e. real surface out to ~radius + 5*sqrt2.
+        args = self._args(ghost_distance="auto")
+        cells = np.arange(0.0, 80.0, 0.5)
+        x = np.repeat(cells, 2)
+        y = np.concatenate((np.zeros(cells.size), np.zeros(cells.size)))
+        z = np.full(x.size, -1.2)
+        valid = np.ones((2, x.size // 2), dtype=bool)
+        values = np.full(valid.shape, -1.2, dtype=np.float32)
+        result = {"values": values, "valid": valid, "origin": (0.0, 0.0),
+                  "resolution": 0.5, "stages": {}, "memory_bytes": 0,
+                  "raw_cells": valid.size, "noise_cells": valid.size,
+                  "pit_masked": 0, "outliers": 0, "batches": 1,
+                  "corridor_points": valid.size, "points": valid.size}
+        trajectory = np.column_stack((np.zeros(5), np.zeros(5), np.zeros(5)))
+        metrics, _arrays = eval_dsm.evaluate(result, trajectory, args)
+        far = metrics["ghost_cells_far"]
+        self.assertEqual(far["basis"], "corridor_bound")
+        self.assertAlmostEqual(far["distance_m"], 30.0 + 5.0 * np.sqrt(2.0),
+                               places=3)
+        # 39.6 m-79.6 m cells are outside the bound; 30-37 m ones are not.
+        self.assertGreater(far["cells"], 0)
+        self.assertEqual(far["cells"], metrics["cells_beyond_corridor_bound"])
+        self.assertGreater(far["max_distance_m"], 39.6)
+
+    def test_explicit_distance_is_honoured(self):
+        args = self._args(ghost_distance=12.0)
+        valid = np.ones((1, 60), dtype=bool)
+        result = {"values": np.zeros((1, 60), np.float32), "valid": valid,
+                  "origin": (0.0, 0.0), "resolution": 0.5, "stages": {},
+                  "memory_bytes": 0, "raw_cells": 60, "noise_cells": 60,
+                  "pit_masked": 0, "outliers": 0, "batches": 1,
+                  "corridor_points": 60, "points": 60}
+        trajectory = np.zeros((1, 3))
+        metrics, _arrays = eval_dsm.evaluate(result, trajectory, args)
+        self.assertEqual(metrics["ghost_cells_far"]["basis"], "explicit")
+        self.assertAlmostEqual(metrics["ghost_cells_far"]["distance_m"], 12.0)
+
 
 class PcdRoundTripTest(unittest.TestCase):
 
@@ -157,6 +243,7 @@ class PcdRoundTripTest(unittest.TestCase):
         self.assertEqual(metrics["ghost_cells_x_gt"]["cells"], 0)
         self.assertEqual(metrics["ghost_cells_far"]["cells"], 0)
         self.assertEqual(metrics["primary"]["ghost_cells_far"], 0)
+        self.assertEqual(metrics["cells_beyond_corridor_bound"], 0)
         self.assertIsNotNone(metrics["trajectory"])
         self.assertAlmostEqual(metrics["trajectory"]["delta_median"], -1.0,
                                places=2)
@@ -164,6 +251,28 @@ class PcdRoundTripTest(unittest.TestCase):
             metrics["primary"]["trajectory_ground_like_median"], -1.0,
             places=2)
         self.assertEqual(metrics["trajectory"]["canopy_cells"], 0)
+
+    def test_pipeline_is_deterministic(self):
+        # Same input, same batch boundaries, same output: a replay must not
+        # change the surface because of ordering or dict iteration.
+        grid = np.arange(0.0, 8.0, 0.5)
+        gx, gy = np.meshgrid(grid, grid)
+        points = np.column_stack((np.repeat(gx.ravel(), 3),
+                                  np.repeat(gy.ravel(), 3),
+                                  np.tile([-1.0, -1.1, -0.9], gx.size)))
+        trajectory = np.column_stack((np.arange(0.0, 8.0, 0.5),
+                                      np.full(16, 4.0), np.zeros(16)))
+        args = eval_dsm.argparse.Namespace(
+            resolution=0.5, corridor_radius=30.0, corridor_cell=5.0,
+            voxel=0.3, min_neighbors=3, cell_rank=3, batch_points=500,
+            min_cell_hits=1, max_jump=0.0, ghost_x=45.0,
+            ghost_distance="auto", traj_radius=1.0,
+            plane_normal=(0.0, 0.0, 1.0), plane_point=(0.0, 0.0, -1.0))
+        first = eval_dsm.run_pipeline(points, args, trajectory)
+        second = eval_dsm.run_pipeline(points, args, trajectory)
+        self.assertEqual(first["values"].shape, second["values"].shape)
+        np.testing.assert_array_equal(first["values"], second["values"])
+        np.testing.assert_array_equal(first["valid"], second["valid"])
 
     def test_legacy_aggregation_needs_two_batches(self):
         args = eval_dsm.argparse.Namespace(

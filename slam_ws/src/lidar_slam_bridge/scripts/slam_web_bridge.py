@@ -24,7 +24,7 @@ Parameters (private):
     ~server_port       default 8766
     ~tile_size         default 20.0 m
     ~voxel_size        default 0.15 m
-    ~max_voxels        default 2000000
+    ~max_voxels        default 4000000 (sorted int64 keys: 8 bytes each)
     ~max_tiles         default 20000
     ~trajectory_min_step default 0.01 m
 """
@@ -109,7 +109,8 @@ class SlamWebBridge(object):
         self.server_port = int(rospy.get_param("~server_port", 8766))
         self.tile_size = float(rospy.get_param("~tile_size", 20.0))
         self.voxel_size = float(rospy.get_param("~voxel_size", 0.15))
-        self.max_voxels = int(rospy.get_param("~max_voxels", 2000000))
+        self.max_voxels = int(rospy.get_param(
+            "~max_voxels", slam_voxel.DEFAULT_MAX_VOXELS))
         self.max_tiles = int(rospy.get_param("~max_tiles", 20000))
         self.min_step = float(rospy.get_param("~trajectory_min_step", 0.01))
 
@@ -144,9 +145,11 @@ class SlamWebBridge(object):
                 rospy.logerr("[slam_web_bridge] loop closure disabled: %s" % exc)
                 self.loop_closure = None
 
-        self.tiles = {}            # (tx,ty,tz) -> set(voxel_key)
+        # Per-tile sorted int64 voxel keys (see slam_voxel.VoxelIndex).
+        self.tiles = slam_voxel.VoxelIndex(self.max_voxels, self.max_tiles)
         self.voxel_count = 0
         self.dropped = 0
+        self.capacity_warned = False
         self.traj_count = 0
         self.last_traj_xyz = None
         self.lock = threading.Lock()
@@ -295,8 +298,10 @@ class SlamWebBridge(object):
 
     def _reset(self):
         with self.lock:
-            self.tiles = {}
+            self.tiles = slam_voxel.VoxelIndex(self.max_voxels,
+                                              self.max_tiles)
             self.voxel_count = 0
+            self.capacity_warned = False
             self.traj_count = 0
             self.last_traj_xyz = None
         while True:
@@ -394,6 +399,17 @@ class SlamWebBridge(object):
                 limit, self.max_tiles, self.max_voxels, self.tiles)
             self.voxel_count += result.new_voxels
             self.dropped += result.dropped
+            warn = result.capacity_hit and not self.capacity_warned
+            if warn:
+                self.capacity_warned = True
+        if warn:
+            rospy.logwarn(
+                "[slam_web_bridge] voxel capacity reached (~max_voxels=%d, "
+                "%.1f MB of keys): new voxels are being dropped, so the "
+                "global map and the DSM stop growing here. Restart with a "
+                "larger ~max_voxels (8 bytes per voxel) if RAM allows."
+                % (self.max_voxels,
+                   self.tiles.memory_bytes() / 1048576.0))
         for key3, packed in result.tiles:
             self._enqueue(protocol.map_tile(
                 key3[0], key3[1], key3[2], packed))
@@ -403,8 +419,10 @@ class SlamWebBridge(object):
         world = self.loop_closure.build_map()
         trajectory = self.loop_closure.corrected_trajectory()
         with self.lock:
-            self.tiles = {}
+            self.tiles = slam_voxel.VoxelIndex(self.max_voxels,
+                                              self.max_tiles)
             self.voxel_count = 0
+            self.capacity_warned = False
             self.traj_count = 0
             self.last_traj_xyz = None
         while True:
@@ -434,13 +452,18 @@ class SlamWebBridge(object):
             tiles = len(self.tiles)
             voxels = self.voxel_count
             traj = self.traj_count
+            key_bytes = self.tiles.memory_bytes()
+            capacity = self.tiles.capacity_hit
         extra = ""
         if self.loop_closure is not None:
             stats = self.loop_closure.stats()
             extra = " keyframes=%d loops=%d" % (
                 stats["keyframes"], stats["loops"])
-        log_info("voxels=%d tiles=%d trajectory=%d dropped=%d queue=%d%s" %
-                 (voxels, tiles, traj, self.dropped, self.queue.qsize(), extra))
+        log_info("voxels=%d tiles=%d trajectory=%d dropped=%d queue=%d "
+                 "keys=%.1fMB capacity=%s%s" %
+                 (voxels, tiles, traj, self.dropped, self.queue.qsize(),
+                  key_bytes / 1048576.0,
+                  "reached" if capacity else "ok", extra))
 
 
 def main():

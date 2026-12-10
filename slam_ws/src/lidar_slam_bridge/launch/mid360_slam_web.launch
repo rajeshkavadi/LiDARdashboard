@@ -9,7 +9,11 @@
   <arg name="backend_name" default="fastlio2" />
   <arg name="tile_size" default="20.0" />
   <arg name="voxel_size" default="0.15" />
-  <arg name="max_voxels" default="2000000" />
+  <!-- Per-tile sorted int64 voxel keys cost 8 bytes each, so 4,000,000
+       voxels need ~32 MB of key storage (the old Python set needed ~10x
+       that). Raise it further if RAM allows; the exporter logs a warning
+       instead of dropping new voxels silently once it is reached. -->
+  <arg name="max_voxels" default="4000000" />
   <arg name="input_topic" default="/livox/lidar" />
   <arg name="custom_topic" default="/livox/lidar_custom" />
   <arg name="custom_msg_pkg" default="livox_ros_driver" />

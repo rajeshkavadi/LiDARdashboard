@@ -31,7 +31,7 @@ def make_args(**overrides):
     args = argparse.Namespace(
         backend="http://127.0.0.1:9",       # never reached in these tests
         resolution=0.5, origin_x=0.0, origin_y=0.0,
-        min_cell_hits=2, max_jump=3.0,
+        min_cell_hits=1, max_jump=0.0,
         corridor_radius=30.0, corridor_cell=5.0,
         voxel=0.3, min_neighbors=3, cell_rank=3,
         flush_interval=2.0, batch_points=20000,
@@ -147,7 +147,7 @@ class Stage4GridTest(unittest.TestCase):
         self.assertEqual(int(grid.hits.max()), 1)
 
     def test_running_estimate_is_a_median_not_the_first_value(self):
-        grid = dem_service.DemGrid(0.5, min_hits=2, max_jump=3.0)
+        grid = dem_service.DemGrid(0.5, min_hits=2)
         xs = np.asarray([1.0])
         ys = np.asarray([1.0])
         grid.aggregate(xs, ys, np.asarray([0.0]), 1)
@@ -157,15 +157,52 @@ class Stage4GridTest(unittest.TestCase):
         self.assertAlmostEqual(value, 1.0, places=3,
                                msg="estimate must follow the 3-sample median")
 
-    def test_huge_jump_is_rejected_after_confirmation(self):
-        grid = dem_service.DemGrid(0.5, min_hits=2, max_jump=3.0)
+    def test_single_isolated_high_point_does_not_raise_the_cell(self):
+        grid = dem_service.DemGrid(0.5, min_hits=1)
+        xs = np.asarray([1.0])
+        ys = np.asarray([1.0])
+        grid.aggregate(xs, ys, np.asarray([2.0]), 1)
+        grid.aggregate(xs, ys, np.asarray([2.0]), 2)
+        grid.aggregate(xs, ys, np.asarray([60.0]), 3)     # one stray return
+        value = float(grid.values[grid.valid_mask()][0])
+        self.assertAlmostEqual(value, 2.0, places=3,
+                               msg="a lone outlier must not lift the surface")
+        grid.aggregate(xs, ys, np.asarray([2.0]), 4)
+        self.assertAlmostEqual(float(grid.values[grid.valid_mask()][0]), 2.0,
+                               places=3)
+
+    def test_legitimate_surface_may_rise_more_than_three_metres(self):
+        """A wall seen low first, then its roof: no jump limit may block it."""
+        grid = dem_service.DemGrid(0.5, min_hits=1, max_jump=3.0)
+        xs = np.asarray([1.0])
+        ys = np.asarray([1.0])
+        for batch, z in enumerate((0.5, 0.5), start=1):
+            grid.aggregate(xs, ys, np.asarray([z]), batch)
+        grid.aggregate(xs, ys, np.asarray([9.5]), 3)   # +9 m in one batch
+        grid.aggregate(xs, ys, np.asarray([9.5]), 4)
+        self.assertAlmostEqual(float(grid.values[grid.valid_mask()][0]), 9.5,
+                               places=3,
+                               msg="upward changes must never be gated")
+        self.assertEqual(grid.outliers, 0)
+
+    def test_multiple_consistent_higher_observations_update_the_surface(self):
+        grid = dem_service.DemGrid(0.5, min_hits=1)
+        xs = np.asarray([1.0])
+        ys = np.asarray([1.0])
+        for batch, z in enumerate((0.0, 6.0, 6.0), start=1):
+            grid.aggregate(xs, ys, np.asarray([z]), batch)
+        valid = grid.valid_mask()
+        self.assertAlmostEqual(float(grid.values[valid][0]), 6.0, places=3)
+        self.assertEqual(int(grid.hits[valid][0]), 3)
+
+    def test_optional_downward_gate_rejects_a_dropout_only(self):
+        grid = dem_service.DemGrid(0.5, min_hits=1, max_jump=3.0)
         xs = np.asarray([1.0])
         ys = np.asarray([1.0])
         grid.aggregate(xs, ys, np.asarray([0.0]), 1)
         grid.aggregate(xs, ys, np.asarray([0.0]), 2)
-        grid.aggregate(xs, ys, np.asarray([50.0]), 3)
-        value = float(grid.values[grid.valid_mask()][0])
-        self.assertLess(abs(value), 0.5)
+        grid.aggregate(xs, ys, np.asarray([-50.0]), 3)   # downward dropout
+        self.assertLess(abs(float(grid.values[grid.valid_mask()][0])), 0.5)
         self.assertGreaterEqual(grid.outliers, 1)
 
     def test_grid_growth_preserves_cells(self):
@@ -244,6 +281,23 @@ class ServiceBatchTest(unittest.TestCase):
         service.flush(force=True)
         self.assertEqual(service.batches, 0)
 
+    def test_geotiff_failure_is_surfaced_not_swallowed(self):
+        service = make_service()
+        service.args.export_interval = 0.0
+        original = dem_service.write_dsm_geotiff
+        dem_service.write_dsm_geotiff = lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("disk full"))
+        try:
+            # A grid with one cell so the export path is reached.
+            service.grid.aggregate(np.asarray([1.0]), np.asarray([1.0]),
+                                   np.asarray([0.0]), 1)
+            service.last_export = 0.0
+            service.write_exports()
+        finally:
+            dem_service.write_dsm_geotiff = original
+        self.assertIn("disk full", service.geotiff_error or "")
+        self.assertIn("geotiff", service.error or "")
+
     def test_short_batch_leaves_grid_empty(self):
         service = make_service(batch_points=10)
         service.ingest(np.asarray([[0.0, 0.0, 1.0], [0.1, 0.1, 1.0]]))
@@ -258,13 +312,20 @@ class ServiceBatchTest(unittest.TestCase):
         service.ingest(points)
         service.flush(force=True)
         self.assertGreater(service.grid.width, 0)
-        # One batch only: seen but not yet published.
+        # min_hits=1: a single batch already publishes its cells, because the
+        # exporter sends each voxel only once.
         status = service.grid.stats()
         self.assertGreater(status["confirmed_cells"], 0)
-        self.assertEqual(status["valid_cells"], 0)
-        service.ingest(points)
-        service.flush(force=True)
-        self.assertGreater(service.grid.stats()["valid_cells"], 0)
+        self.assertGreater(status["valid_cells"], 0)
+        self.assertEqual(status["valid_cells"], status["confirmed_cells"])
+
+    def test_min_hits_one_publishes_a_single_batch(self):
+        grid = dem_service.DemGrid(0.5, min_hits=1)
+        grid.aggregate(np.asarray([1.0]), np.asarray([1.0]),
+                       np.asarray([3.0]), 1)
+        valid = grid.valid_mask()
+        self.assertTrue(valid.any())
+        self.assertAlmostEqual(float(grid.values[valid][0]), 3.0, places=3)
 
 
 class ProtocolTest(unittest.TestCase):

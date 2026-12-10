@@ -16,9 +16,12 @@ Pipeline per batch:
     -> Stage 1  trajectory corridor filter      (30 m, 5 m lookup grid)
     -> Stage 2  voxel neighbourhood noise filter (0.3 m, 3x3x3, >=3 occupied)
     -> Stage 3  robust elevation per 0.5 m cell  (3rd highest z in the batch)
-    -> Stage 4  incremental robust aggregation  (median of last batches,
-                                                >=2 independent contributions)
-    -> Stage 5  pit / spike diagnostics          (5x5 neighbourhood median)
+    -> Stage 4  incremental robust aggregation  (rolling median of the last
+                                                three independent observations;
+                                                one batch publishes a cell)
+    -> Stage 5  pit / spike diagnostics          (5x5 neighbourhood median;
+                                                supplementary, not an
+                                                acceptance metric)
     -> send a FULL grid on extent change, PATCH rectangles otherwise (LVD1)
 
 Coordinates are LOCAL metres in the SLAM map frame.  No CRS, no GPS, no
@@ -225,25 +228,37 @@ def robust_cell_elevation(points, resolution, origin_x, origin_y, rank=3):
 class DemGrid(object):
     """Sparse-in-Y, dense-in-memory elevation grid in LOCAL coordinates.
 
-    Besides the published elevation raster it tracks, per cell, how many
-    independent batches contributed and the previous estimate, so the running
-    value is a robust median of the last three contributions rather than a
-    maximum (a max would keep a single high ghost point forever).
+    Aggregation strategy (implemented 2026-12-09): each cell keeps a rolling
+    window of its last three *independent* observations and publishes their
+    median.  A single batch therefore publishes a cell (``min_hits=1``) and a
+    surface may move up or down without a jump limit: one high outlier among
+    three observations is out-voted, while repeated higher observations move
+    the cell to the new surface (a roof, a wall, a tree crown).
+
+    ``max_jump`` is an *optional*, disabled-by-default guard that only rejects
+    implausible **downward** steps (dropouts); upward steps are never blocked,
+    because a roof really can appear after a low wall was seen first.
+
+    The exporter sends each voxel only once, so a DSM batch never contains a
+    repeated observation of the same voxel: temporal persistence is *not*
+    available here and is not claimed.  ``batch_id`` only stops a replayed or
+    duplicated batch from being counted twice.
     """
 
     def __init__(self, resolution=0.5, origin_x=0.0, origin_y=0.0,
-                 min_hits=2, max_jump=3.0):
+                 min_hits=1, max_jump=0.0):
         self.extent_changed = False
         self.resolution = float(resolution)
         self.origin_x = float(origin_x)
         self.origin_y = float(origin_y)
         self.width = 0
         self.height = 0
-        self.min_hits = int(min_hits)
+        self.min_hits = max(1, int(min_hits))
         self.max_jump = float(max_jump)
         self.values = np.zeros((0, 0), dtype=np.float32)
         self.hits = np.zeros((0, 0), dtype=np.int32)
-        self.previous = np.zeros((0, 0), dtype=np.float32)
+        # Rolling window of the last three accepted observations per cell.
+        self.history = np.zeros((0, 0, 3), dtype=np.float32)
         self.last_batch = np.zeros((0, 0), dtype=np.int64)
         self.outliers = 0
 
@@ -268,10 +283,10 @@ class DemGrid(object):
         if shift_x or shift_y or grow_x or grow_y:
             new_width = self.width + shift_x + grow_x
             new_height = self.height + shift_y + grow_y
-            old = (self.values, self.hits, self.previous, self.last_batch)
+            old = (self.values, self.hits, self.history, self.last_batch)
             self._allocate(new_height, new_width)
             for name, array in zip(
-                    ("values", "hits", "previous", "last_batch"), old):
+                    ("values", "hits", "history", "last_batch"), old):
                 target = getattr(self, name)
                 target[shift_y:shift_y + self.height,
                        shift_x:shift_x + self.width] = array
@@ -285,7 +300,7 @@ class DemGrid(object):
     def _allocate(self, height, width):
         self.values = np.full((height, width), np.nan, dtype=np.float32)
         self.hits = np.zeros((height, width), dtype=np.int32)
-        self.previous = np.full((height, width), np.nan, dtype=np.float32)
+        self.history = np.full((height, width, 3), np.nan, dtype=np.float32)
         self.last_batch = np.full((height, width), -1, dtype=np.int64)
 
     # -- aggregation ------------------------------------------------------
@@ -298,8 +313,10 @@ class DemGrid(object):
     def aggregate(self, xs, ys, elevation, batch_id):
         """Merge one batch's per-cell elevation estimates.
 
-        ``batch_id`` makes reprocessing the same batch a no-op, so a replay or
-        a duplicate delivery cannot inflate a cell's hit count.
+        Each observation enters a per-cell rolling window of the last three
+        values; the published elevation is their median.  ``batch_id`` makes
+        reprocessing the same batch a no-op, so a replay or a duplicate
+        delivery cannot inflate a cell's observation count.
         Returns the touched bbox or None.
         """
         if len(xs) == 0:
@@ -319,7 +336,7 @@ class DemGrid(object):
 
         values = self.values.reshape(-1)
         hits = self.hits.reshape(-1)
-        previous = self.previous.reshape(-1)
+        history = self.history.reshape(-1, 3)
         last_batch = self.last_batch.reshape(-1)
 
         fresh = last_batch[flat_index] != batch_id
@@ -330,32 +347,28 @@ class DemGrid(object):
             return None
 
         seen = hits[flat_index]
-        first = seen == 0
-        if first.any():
-            idx = flat_index[first]
-            values[idx] = z[first]
-            previous[idx] = z[first]
-            hits[idx] = 1
-        update = ~first
-        if update.any():
-            idx = flat_index[update]
-            new_z = z[update]
-            estimate = values[idx]
-            prior = previous[idx]
-            median = np.median(np.stack((estimate, prior, new_z), axis=1),
-                               axis=1).astype(np.float32)
-            jump = np.abs(new_z - estimate)
-            reject = (seen[update] >= self.min_hits) & (jump > self.max_jump)
-            self.outliers += int(reject.sum())
-            accept = ~reject
-            if accept.any():
-                target = idx[accept]
-                # `previous` is the *last accepted contribution*, so the
-                # running estimate is a genuine median of the last three
-                # independent batch values rather than a frozen first value.
-                previous[target] = new_z[accept]
-                values[target] = median[accept]
-                hits[target] = seen[update][accept] + 1
+        # Optional downward-only outlier gate (disabled by default).  Upward
+        # steps are always allowed: a roof or tree crown is a real surface.
+        if self.max_jump > 0:
+            current = values[flat_index]
+            drop = (np.isfinite(current) &
+                    ((z - current) < -self.max_jump) &
+                    (seen >= self.min_hits))
+            if drop.any():
+                self.outliers += int(drop.sum())
+                keep = ~drop
+                flat_index = flat_index[keep]
+                z = z[keep]
+                seen = seen[keep]
+                if flat_index.size == 0:
+                    self.extent_changed = changed
+                    return None
+
+        slot = seen % 3
+        history[flat_index, slot] = z
+        with np.errstate(all="ignore"):
+            values[flat_index] = np.nanmedian(history[flat_index], axis=1)
+        hits[flat_index] = seen + 1
         last_batch[flat_index] = batch_id
         self.extent_changed = changed
         return (int(ix.min()), int(iy.min()), int(ix.max()), int(iy.max()))
@@ -373,13 +386,18 @@ class DemGrid(object):
         return block
 
     def pit_spike_report(self, bbox, pit_depth=1.0, spike_height=2.0,
-                         window=2, pit_max_hits=2):
+                         window=2, pit_max_hits=0):
         """5x5 neighbourhood median analysis of the touching bbox.
 
-        A cell more than ``pit_depth`` below the median of its 5x5 neighbours
-        is only *masked* when it also has few contributions (``pit_max_hits``):
-        a genuine pit seen repeatedly is kept.  Cells more than
-        ``spike_height`` above the median are counted, not masked.
+        This is a **diagnostic**, not a gate.  A DSM legitimately contains
+        cells far from their neighbours' median (kerbs, walls, vehicles, a hole
+        in a roof, the edge between ground and a hedge), so neither ratio is a
+        quality metric and by default (``pit_max_hits=0``) nothing is masked:
+        masking low cells silently deleted most of the real ground surface
+        when the portfolio of cells is single-observation (``min_hits=1``).
+
+        ``pit_max_hits > 0`` re-enables masking of low cells that were seen at
+        most that many times, for experiments only.
         """
         if self.width == 0 or bbox is None:
             return None
@@ -414,18 +432,22 @@ class DemGrid(object):
         diff = values - neighbour_median
         pits = valid & np.isfinite(diff) & (diff < -pit_depth)
         spikes = valid & np.isfinite(diff) & (diff > spike_height)
-        mask = pits & (hits <= pit_max_hits)
+        mask = (pits & (hits <= pit_max_hits)) if pit_max_hits > 0 \
+            else np.zeros(pits.shape, dtype=bool)
         # A single low ghost must not erase a well-supported surface either.
         mask &= (~np.isnan(neighbour_median))
         masked = int(mask.sum())
         if masked:
             self.hits[y0:y1 + 1, x0:x1 + 1][mask] = 0
             self.values[y0:y1 + 1, x0:x1 + 1][mask] = np.nan
+            self.history[y0:y1 + 1, x0:x1 + 1][mask] = np.nan
         return {"pit_cells": int(pits.sum()),
                 "pit_ratio": float(pits.sum()) / float(counts),
                 "spike_cells": int(spikes.sum()),
                 "spike_ratio": float(spikes.sum()) / float(counts),
-                "masked": masked}
+                "masked": masked,
+                "note": "supplementary diagnostic: walls, kerbs and vehicles "
+                        "also sit away from the 5x5 median"}
 
     # -- reporting --------------------------------------------------------
     def stats(self):
@@ -457,14 +479,21 @@ def _geokey_directory():
 def write_dsm_geotiff(path, grid, nodata=NODATA):
     """Write the DSM raster as a georeferenced Float32 GeoTIFF.
 
-    Uses ``tifffile`` (pure Python wheel, installed with
-    ``python3 -m pip install --user tifffile``) with explicit GeoTIFF tags
-    instead of a hand-rolled TIFF writer.  The grid is flipped vertically
-    because TIFF row 0 is the northern edge while the SLAM grid row 0 is the
-    southern edge.
-    """
-    import tifffile
+    Uses ``tifffile`` (pinned in ``requirements.txt``; 2020.9.3 is the last
+    release that still supports the dashboard's Python 3.6) with explicit
+    GeoTIFF tags instead of a hand-rolled TIFF writer.  The grid is flipped
+    vertically because TIFF row 0 is the northern edge while the SLAM grid
+    row 0 is the southern edge.
 
+    Raises instead of returning a silent ``False`` when the writer is missing
+    or fails, so the caller can surface the error in the DSM status.
+    """
+    try:
+        import tifffile
+    except ImportError as exc:  # pragma: no cover - dependency problem
+        raise RuntimeError(
+            "tifffile is required for GeoTIFF export (pip install "
+            "tifffile==2020.9.3): %s" % exc)
     height, width = grid.values.shape
     if height == 0 or width == 0:
         return False
@@ -540,6 +569,8 @@ class DemService(object):
         self.last_export = 0.0
         self.last_broadcast = 0.0
         self.broadcast_lock = threading.Lock()
+        self.geotiff_error = None
+        self.geotiff_written_at = None
         # diagnostics
         self.points_received = 0
         self.points_corridor = 0
@@ -608,8 +639,11 @@ class DemService(object):
             "voxel_size_m": self.args.voxel,
             "min_neighbours": self.args.min_neighbors,
             "min_cell_hits": self.grid.min_hits,
-            "aggregation": "median3+2hits",
+            "aggregation": "median3",
+            "max_jump_m": self.grid.max_jump or None,
             "outliers_rejected": self.grid.outliers,
+            "geotiff_error": self.geotiff_error,
+            "geotiff_written_at": self.geotiff_written_at,
             "pit_cells": self.pit_cells,
             "pit_ratio": self.pit_ratio,
             "spike_cells": self.spike_cells,
@@ -780,6 +814,8 @@ class DemService(object):
             except Exception as exc:  # noqa: BLE001 - keep the service up
                 self.error = "flush failed: %s" % exc
                 self.status = "error"
+                import traceback
+                traceback.print_exc()
 
     def flush(self, force=False):
         """Run one batch through the DSM stages and publish the result."""
@@ -844,12 +880,18 @@ class DemService(object):
             self.spike_cells = report["spike_cells"]
             self.spike_ratio = report["spike_ratio"]
             self.masked_cells += report["masked"]
-            if report["masked"] and self.dirty is not None:
+            if report["masked"]:
+                # broadcast() (status loop) may have consumed self.dirty since
+                # the guard above, so re-check inside the lock. Reading it
+                # outside produced "'NoneType' object is not subscriptable"
+                # and lost the batch's publish on a 16-minute replay.
                 with self.lock:
-                    pad = 3
-                    self.dirty = (max(0, self.dirty[0] - pad),
-                                  max(0, self.dirty[1] - pad),
-                                  self.dirty[2] + pad, self.dirty[3] + pad)
+                    if self.dirty is not None:
+                        pad = 3
+                        self.dirty = (max(0, self.dirty[0] - pad),
+                                      max(0, self.dirty[1] - pad),
+                                      self.dirty[2] + pad,
+                                      self.dirty[3] + pad)
         if self.status != "error":
             self.status = "ready"
         self._finish_batch(started, since)
@@ -895,6 +937,8 @@ class DemService(object):
                 "max_elevation_m": stats["max_elevation"],
                 "dsm_cells": stats["valid_cells"],
                 "min_cell_hits": self.grid.min_hits,
+                "aggregation": "median3",
+                "max_jump_m": self.grid.max_jump or None,
                 "batches": self.batches,
                 "points_received": self.points_received,
                 "points_corridor": self.points_corridor,
@@ -906,7 +950,6 @@ class DemService(object):
                 "spike_ratio": self.spike_ratio,
                 "status": self.status,
                 "has_grid": bool(self.grid.width and stats["valid_cells"]),
-                "aggregation": "median3+2hits",
                 "updated_at": time.time(),
                 "note": ("Local SLAM map frame; X/Y are relative metres from "
                          "the first map origin. No geographic CRS is assigned."),
@@ -925,8 +968,20 @@ class DemService(object):
             with self.lock:
                 write_dsm_geotiff(raster_path, grid)
             meta["geotiff"] = raster_path
-        except Exception as exc:  # noqa: BLE001
-            self.error = "geotiff export: %s" % exc
+            meta["geotiff_error"] = None
+            self.geotiff_error = None
+            self.geotiff_written_at = meta["updated_at"]
+        except Exception as exc:  # noqa: BLE001 - report, never crash the worker
+            message = "geotiff export failed: %s" % exc
+            self.geotiff_error = message
+            self.error = message
+            meta["geotiff_error"] = message
+            sys.stderr.write("[dsm] %s\n" % message)
+            try:
+                with open(os.path.join(outdir, "dem_meta.json"), "w") as handle:
+                    json.dump(meta, handle, indent=2)
+            except OSError:
+                pass
 
     # -- lifecycle --------------------------------------------------------
     def reset(self):
@@ -949,6 +1004,8 @@ class DemService(object):
             self.pit_ratio = 0.0
             self.spike_ratio = 0.0
             self.masked_cells = 0
+            self.geotiff_error = None
+            self.geotiff_written_at = None
             self.flush_ms.clear()
             self.latency_s.clear()
             self.dirty = None
@@ -1014,17 +1071,23 @@ def main():
                         help="occupied 3x3x3 voxels required to keep a point")
     parser.add_argument("--cell-rank", type=int, default=3,
                         help="per-batch per-cell elevation rank (3rd highest)")
-    parser.add_argument("--min-cell-hits", type=int, default=2,
-                        help="independent batches required before a cell is "
-                             "published")
-    parser.add_argument("--max-jump", type=float, default=3.0,
-                        help="reject a batch value this far from the running "
-                             "estimate once the cell is confirmed (metres)")
+    parser.add_argument("--min-cell-hits", type=int, default=1,
+                        help="observations required before a cell is "
+                             "published (default 1: the exporter sends each "
+                             "voxel only once, so a 2-batch rule would hide "
+                             "roughly half of the legitimate surface)")
+    parser.add_argument("--max-jump", type=float, default=0.0,
+                        help="optional downward-only outlier gate in metres "
+                             "(0 = off; the rolling 3-sample median already "
+                             "rejects a single isolated outlier and never "
+                             "blocks a surface rising, e.g. a roofline)")
     parser.add_argument("--pit-depth", type=float, default=1.0)
     parser.add_argument("--spike-height", type=float, default=2.0)
-    parser.add_argument("--pit-max-hits", type=int, default=2,
-                        help="mask pits only in cells with at most this many "
-                             "contributions")
+    parser.add_argument("--pit-max-hits", type=int, default=0,
+                        help="mask low cells seen at most this many times "
+                             "(0 = off, the default: pit/spike ratios are "
+                             "reported as diagnostics only, never used to "
+                             "delete surface)")
     parser.add_argument("--export-interval", type=float, default=20.0,
                         help="seconds between GeoTIFF exports (0 = off)")
     parser.add_argument("--out-dir", default=os.environ.get(

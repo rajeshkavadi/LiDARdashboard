@@ -178,6 +178,16 @@ class MapHub(object):
         for chunk in chunks:
             yield chunk
 
+    def iter_trajectory_xyz(self):
+        """Yield ``(x, y, z)`` for every accumulated trajectory point."""
+        with self._cond:
+            chunks = list(self._trajectory)
+        for chunk in chunks:
+            count = len(chunk) // protocol.TRAJ_POINT_BYTES
+            for i in range(count):
+                yield struct.unpack_from("<3d", chunk,
+                                         i * protocol.TRAJ_POINT_BYTES)
+
     def stats(self):
         now = time.time()
         with self._cond:

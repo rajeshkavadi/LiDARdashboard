@@ -180,3 +180,7 @@ jinja2==3.0.3
 itsdangerous==2.0.1
 markupsafe==2.0.1
 numpy==1.19.5
+# DSM GeoTIFF export (webapp/dem_service.py). 2020.9.3 is the last release
+# that installs on the Python 3.6 of Ubuntu 18.04 / JetPack 4.x; newer
+# tifffile (>= 2021.6) requires Python >= 3.7.
+tifffile==2020.9.3

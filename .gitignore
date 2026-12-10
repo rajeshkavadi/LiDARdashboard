@@ -1,6 +1,11 @@
 *.bag
-*.bag
 
-# Python bytecode / caches
+# Python bytecode / caches. Tracked .pyc files from earlier commits were
+# removed from the index (`git rm --cached`) on 2026-12-09; they are generated
+# artifacts and must not be committed.
 *.pyc
 __pycache__/
+
+# Exception: vendor/py2 is a vendored Python 2 wheel (scipy for py2 on a host
+# without python-scipy); its compiled modules ship with the vendored package.
+!vendor/py2/**

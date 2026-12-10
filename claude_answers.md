@@ -1594,3 +1594,189 @@ rostopic hz /livox/lidar /livox/lidar_custom /Odometry
 # rebuild FAST-LIO2 as Release (if building in this checkout)
 cd slam_ws && catkin_make -DCMAKE_BUILD_TYPE=Release
 ```
+
+---
+
+# 15. 2026-12-10 — review close-out: DSM acceptance metrics, Gate A with the DSM worker, tornado diagnosis
+
+Nothing was committed or pushed. The working tree holds the 2026-12-09 DSM /
+converter / exporter work plus the small evaluation and documentation changes
+from today. No sensor, config, FAST-LIO2 source or dataset was modified.
+
+## A. What was finished today
+
+1. `tools/eval_dsm.py` now reports a **primary** block that matches the review:
+   - ground-plane violation (% of valid cells >1 m below the fitted plane);
+   - trajectory height on `ground_like` cells only
+     (`ground_like_median`, `ground_like_p90`), with canopy cells (>2 m above
+     the path) counted separately;
+   - a **stable ghost definition** (`ghost_cells_far` = valid cells farther
+     than `--ghost-distance`, default 30 m, from the walked path) alongside the
+     historical `ghost_cells_x_gt` (x > 45 m). Distance is independent of how
+     far the map extends, so it is comparable between runs; the x > 45 m count
+     is not.
+   - `delta_median` is kept for historical comparison only and is explicitly
+     labelled canopy-inclusive in the JSON.
+   New CLI flag: `--ghost-distance` (default 30.0 m).
+2. `tests/test_eval_dsm.py` updated for the new argument and now asserts
+   `primary` and `ghost_cells_far`.
+3. Gate A was re-run **with the DSM worker enabled** (the previous Gate A used
+   `NO_DEM=1`), and the map/trajectory/DSM were exported before the stack
+   stopped at the end of the bag.
+4. `README.md` §11.1 now contains copy-paste-ready commands: canonical
+   FAST-LIO2 start, a deliberate `builtin` A/B reproduction in terminal order,
+   the RViz fixed frame (`camera_init`), and commands to stop the stack.
+
+## B. Environment and exact commands
+
+Host: Ubuntu 18.04, 4 cores, 3.7 GB RAM, ROS Melodic, Python 2.7 / 3.6.
+FAST-LIO2: `~/pdal_dem/fastlio_ws`, Release, message package
+`livox_ros_driver`. Loop closure: **off** (`LOOP_CLOSURE=0`), so the map is the
+raw FAST-LIO2 frame for the plane/drift comparison.
+
+```bash
+# master (a stale roscore can be left over; stop it first)
+pkill -INT -f '[r]oscore' || true
+
+# Gate A with DSM enabled, no tunnel, FAST-LIO2, loop closure off
+cd /home/rajesh/rviz_web_app
+setsid env NO_TUNNEL=1 SLAM_BACKEND=fastlio2 LOOP_CLOSURE=0 \
+  ROS_LOG_DIR=/tmp/opencode/gateA/roslog \
+  LIDAR_DEM_DIR=/tmp/opencode/gateA/dem \
+  ./scripts/start_all.sh \
+  /home/rajesh/sensor_recording/2026-12-08/recording_204159/lidar_data/livox_20261208_204159.bag \
+  > /tmp/opencode/gateA/run.log 2>&1 &
+
+# while it runs: sample /api/status; download the map near the end
+curl -s http://127.0.0.1:5000/api/status
+curl -s http://127.0.0.1:5000/api/map/export.pcd -o map.pcd
+curl -s http://127.0.0.1:5000/api/map/export.trajectory -o traj.csv
+
+# A/B on the exported map (same plane, same trajectory)
+python3 tools/eval_dsm.py map.pcd --trajectory traj.csv \
+  --label corrected --out ~/lidar_dem_diagnostics/gateA_dsm_run2
+python3 tools/eval_dsm.py map.pcd --trajectory traj.csv \
+  --label previous --legacy --min-cell-hits 2 --max-jump 3.0 \
+  --out ~/lidar_dem_diagnostics/gateA_dsm_run2
+```
+
+Artefacts (kept): `~/lidar_dem_diagnostics/gateA_dsm_run2/`
+`map.pcd` (1,967,105 points), `traj.csv` (4,604 poses), `mat_pre.txt`
+(9,671 states), `dem_live/current.tif`, `dem_live/dem_meta.json`,
+`api_status_final.json`, `status_timeline.log`, both eval JSONs and eight PNGs.
+
+## C. Gate A with the DSM worker — measured (PASS/FAIL)
+
+Bag: `recording_204159`, 967.52 s, 9,675 `/livox/lidar`, 193,505 `/livox/imu`.
+
+| item | measured | verdict |
+| --- | --- | --- |
+| `/Odometry` states | 9,671 over 967.1 s = **9.999 Hz** | PASS |
+| live cloud | 9.96 fps, 9,494 frames, 19,968 pts | PASS |
+| global map | 2,022,203 points, 148 tiles, **0 dropped** | PASS |
+| end-to-start (first/last 10 s means) | 0.0707 m horizontal, 0.1259 m vertical, **0.1444 m 3-D** | PASS |
+| raw last − first pose | 0.1048 m 3-D | PASS |
+| gravity change | **0.5765°** initial→final, max 0.78° vs first; \|g\| 9.8090 m/s² | PASS |
+| DSM worker | 16,928 cells, 284 batches, flush p95 **77.7 ms**, publish p95 **2.246 s**, `error: null`, `geotiff_error: null` | PASS |
+| DSM elevation | −3.067 .. +20.543 m | — |
+
+This reproduces the 2026-12-09 Gate A improvement: ~10 Hz registration with
+zero dropped scans, sub-0.15 m return-to-start error, and stable gravity. It
+also shows the DSM worker does not perturb SLAM (map 2.02 M points, 0 dropped,
+no flush errors). The map was downloaded at bag time 873.4 s (31.5 MB PCD);
+the final in-memory map had 2.02 M points when the bag ended.
+
+## D. DSM A/B on the Gate A map (primary metrics first)
+
+Same input map, same trajectory, same fitted ground plane
+(normal `(0.0283, 0.0009, 0.9996)`, point `(16.117, −7.706, −1.1215)`).
+
+| metric | corrected (median3, hits 1, no jump gate) | previous (legacy, hits 2, jump 3 m) |
+| --- | ---: | ---: |
+| raw cells | 23,575 | 23,575 |
+| valid / published cells | **21,070 (89.4 % of raw)** | 15,846 (67.2 % of raw) |
+| cells >1 m **below** plane | **0 (0.0 %)** PASS | 0 (0.0 %) PASS |
+| plane median offset | +8.16 m | +4.06 m |
+| trajectory cells within 1 m | 1,062 | 1,006 |
+| canopy cells (>2 m above path) | 839 | 303 |
+| **ground_like median** | **−1.072 m** | −1.087 m |
+| **ground_like P90** | **0.445 m** | 0.479 m |
+| ghost cells >30 m from path | 1,413 (6.71 %) | 516 (3.26 %) |
+| ghost cells x > 45 m (historical) | 3,603 | 2,425 |
+| batch time median / p95 | 26.8 / 65.2 ms | 57.5 / 75.1 ms |
+| grid memory | 1.46 MB | 0.72 MB |
+
+Interpretation:
+
+- **Primary acceptance passes.** The DSM never puts a surface >1 m below the
+  fitted ground plane in either configuration, and the near-path ground-like
+  cells sit 1.07 m below the walked trajectory — the expected hand-held sensor
+  height. This is the metric that replaces the old pit/spike ratio.
+- **Trajectory height is only meaningful on `ground_like`.** 839 of 1,062
+  near-path cells are canopy (the walk is under trees); including them gives
+  `delta_median` +10.66 m, which is a tree, not an error. The JSON says this
+  explicitly; only `ground_like_*` is acceptance.
+- **The corrected configuration publishes more surface, not fewer ghosts.**
+  It accepts single-observation cells (hits 1) and has no 3 m upward gate, so it
+  keeps 89 % of raw cells instead of 67 %. That extra coverage includes far
+  cells: 1,413 vs 516 at >30 m, i.e. the far-cell *fraction* rises from 3.3 % to
+  6.7 %. That is an honest trade-off, not a ghost reduction. The 3 m upward
+  gate is what suppresses far upward outliers in the legacy config; it also
+  blocks real roofs/rises, which is exactly why it was removed.
+- **The x > 45 m count is not a reduction claim.** It grows with coverage
+  (3,603 vs 2,425) and the two configs do not publish the same cell set.
+
+## E. Tornado diagnosis (documented; live A/B NOT RUN today)
+
+The "tornado" is an accumulation-frame failure, not a FAST-LIO2 registration
+bug. `README.md` §11.1 now has the full procedure. Summary:
+
+- **Wrong backend:** without `SLAM_BACKEND=fastlio2`, `start_all.sh` runs the
+  bundled ICP `builtin` backend. It has no IMU/gravity constraint and no loop
+  closure, so yaw drifts and the global map/`/path` wind around while the live
+  scan stays correct.
+- **Looping a stateful backend:** `BAG_LOOP=--loop` rewinds header stamps;
+  FAST-LIO2 integrates a negative dt and corkscrews upward. Loop only with
+  `NO_SLAM=1`, or restart `laserMapping` per pass.
+- **Duplicate publishers:** two `rosbag play`, a leftover `laserMapping` or a
+  driver plus a bag interleave timelines.
+- **RViz fixed frame:** `/cloud_registered`, `/Odometry` and `/path` are in
+  `camera_init`; viewing with `body`/`livox_frame` rotates the world.
+
+The README lists the five-terminal A/B (roscore → web → bridge → builtin SLAM →
+bag), the `watch` command on `/Odometry`, the RViz frame, and the stop commands
+(`pkill -INT` on rosbag/roslaunch/app plus `rosnode kill`).
+
+**Verdict: code/README-confirmed, live `builtin` reproduction NOT RUN in this
+session.** The canonical FAST-LIO2 run in §C is the positive control; no new
+evidence contradicts the existing diagnosis. Do not claim a measured tornado
+from this run.
+
+## F. Tests and validation
+
+| check | result |
+| --- | --- |
+| `python3 -m unittest tests.test_dsm tests.test_slam_voxel tests.test_eval_dsm -v` | **44 OK** |
+| `python2 tests/test_converter.py -v` (ROS + `~/pdal_dem/fastlio_ws` sourced) | **6 OK** |
+| `python3 -m py_compile tools/eval_dsm.py webapp/*.py tests/*.py` | clean |
+| `bash -n scripts/*.sh`; `node --check` on the changed JS | clean (unchanged today) |
+| Gate A with DSM | PASS (§C) |
+| DSM A/B | primary PASS (§D), ghost fraction not reduced |
+
+## G. Remaining issues / not done
+
+1. **Far-cell fraction is not reduced** by the corrected aggregator. If a
+   metric target requires it, add an explicit far-distance rejection (or a
+   second pass once the trajectory is complete) instead of the 3 m upward gate.
+   This is a design decision, not a bug fix.
+2. **Canopy dominates the near-path sample.** Only 223 of 1,062 near-path cells
+   are ground-like on this tree-lined walk; report the sample size with the
+   median.
+3. **DSM publish latency** is 2.25 s p95 because batches publish every ~2 s;
+   acceptable for a surface product, not a live obstacle map.
+4. **Live `builtin` tornado A/B** was not re-run; the procedure is documented.
+5. **Nano parity, live-sensor replay and native CustomMsg** were not tested
+   today (no Nano, no sensor connected). No performance claim is made for the
+   Nano.
+6. **No commit and no push.** `git status` remains the authoritative change
+   list.

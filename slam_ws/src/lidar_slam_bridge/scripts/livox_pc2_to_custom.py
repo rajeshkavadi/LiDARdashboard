@@ -13,6 +13,24 @@ builds (including the Jetson Nano's) are patched for
 ``livox_ros_driver2/CustomMsg``. The message classes are not interchangeable,
 so ``~custom_msg_pkg`` selects the package the running FAST-LIO2 binary uses.
 
+Serialization (2026-12-09)
+--------------------------
+ROS 1 has no typed array of message structs, so building one ``CustomPoint``
+object per point costs ~30 ms for a 20k-point scan and genpy then packs every
+point separately.  The fast path here builds the *exact same wire bytes* with
+numpy: one 19-byte packed record per point
+(``uint32 offset_time, float32 x, float32 y, float32 z, uint8 reflectivity,
+uint8 tag, uint8 line``), then publishes the pre-serialized body through
+``rospy.AnyMsg`` -- the documented way to publish an already-serialized ROS 1
+message.  The advertised type/md5sum remain the real CustomMsg, so subscribers
+(FAST-LIO2, rosbag, rostopic) cannot tell the difference.
+
+The layout is validated against the imported message class at start-up
+(``_slot_types`` and the CustomPoint field sizes); if a build has a different
+definition the node falls back to the reference per-point path instead of
+emitting a wrong wire format.  ``tests/test_converter.py`` compares the two
+paths byte for byte.
+
 Run under ROS Melodic (Python 2.7). It is a read-only adapter: the original
 topic, driver and RViz configuration are untouched.
 
@@ -21,13 +39,87 @@ Parameters (private):
     ~output_topic   default /livox/lidar_custom
     ~custom_msg_pkg default livox_ros_driver (or livox_ros_driver2)
     ~frame_override default "" (keep the input frame)
+    ~fast_serialize default true (false = reference per-point path)
 """
+
+import io
+import struct
 
 import numpy as np
 import rospy
 from sensor_msgs.msg import PointCloud2
+from std_msgs.msg import Header
 
 REQUIRED = ("x", "y", "z", "timestamp")
+
+# One CustomPoint on the wire: 4 + 4 + 4 + 4 + 1 + 1 + 1 = 19 bytes, packed by
+# genpy's "<I3f3B" struct.  numpy packs this dtype with no padding either.
+POINT_DTYPE = np.dtype([
+    ("offset_time", "<u4"),
+    ("x", "<f4"),
+    ("y", "<f4"),
+    ("z", "<f4"),
+    ("reflectivity", "u1"),
+    ("tag", "u1"),
+    ("line", "u1"),
+])
+POINT_BYTES = POINT_DTYPE.itemsize
+assert POINT_BYTES == 19, "CustomPoint wire size changed: %d" % POINT_BYTES
+
+CUSTOMPOINT_TYPES = ["uint32", "float32", "float32", "float32",
+                     "uint8", "uint8", "uint8"]
+CUSTOMMSG_TYPES = ["std_msgs/Header", "uint64", "uint32", "uint8", "uint8[3]",
+                   "@POINTS@"]
+
+
+def fast_layout_supported(msg_class, point_class):
+    """True when the imported classes match the layout this node serializes.
+
+    Anything else (a patched message definition) falls back to the reference
+    per-point path so an unexpected definition can never be written wrong.
+    """
+    if list(getattr(point_class, "_slot_types", [])) != CUSTOMPOINT_TYPES:
+        return False
+    types = list(getattr(msg_class, "_slot_types", []))
+    if len(types) != len(CUSTOMMSG_TYPES):
+        return False
+    for actual, expected in zip(types, CUSTOMMSG_TYPES):
+        if expected == "@POINTS@":
+            if not actual.endswith("/CustomPoint[]"):
+                return False
+        elif actual != expected:
+            return False
+    return True
+
+
+def points_to_bytes(offset_time, x, y, z, reflectivity, tag, line):
+    """Pack one CustomPoint array into the 19-byte-per-point wire blob."""
+    count = x.shape[0]
+    record = np.empty(count, dtype=POINT_DTYPE)
+    record["offset_time"] = offset_time
+    record["x"] = x
+    record["y"] = y
+    record["z"] = z
+    record["reflectivity"] = reflectivity
+    record["tag"] = tag
+    record["line"] = line
+    return record.tobytes()
+
+
+def build_payload(header, timebase, count, point_bytes):
+    """Serialize a CustomMsg body: header, scalars, points (no length prefix).
+
+    ``header`` must be a std_msgs/Header with seq/stamp/frame_id already set;
+    its generated serializer is used so that part can never drift from the
+    message definition.
+    """
+    buffer = io.BytesIO()
+    header.serialize(buffer)
+    buffer.write(struct.pack("<QIB", int(timebase), int(count), 0))
+    buffer.write(struct.pack("<3B", 0, 0, 0))          # rsvd
+    buffer.write(struct.pack("<I", int(count)))
+    buffer.write(point_bytes)
+    return buffer.getvalue()
 
 
 class LivoxPc2ToCustom(object):
@@ -37,18 +129,26 @@ class LivoxPc2ToCustom(object):
         self.msg_pkg = rospy.get_param("~custom_msg_pkg", "livox_ros_driver")
         self.frame_override = rospy.get_param("~frame_override", "")
         self.frame_count = 0
-        self.warned = False
+        self.seq = 0
         self._dtype_cache = {}
 
         self.CustomMsg, self.CustomPoint = self._load_messages(self.msg_pkg)
+        self.fast = bool(rospy.get_param("~fast_serialize", True)) and \
+            fast_layout_supported(self.CustomMsg, self.CustomPoint)
 
         self.publisher = rospy.Publisher(
             self.output_topic, self.CustomMsg, queue_size=2)
         self.subscriber = rospy.Subscriber(
             self.input_topic, PointCloud2, self._on_cloud,
             queue_size=2, buff_size=2 ** 24)
-        rospy.loginfo("[livox_pc2_to_custom] %s -> %s (%s.msg)" %
-                      (self.input_topic, self.output_topic, self.msg_pkg))
+        rospy.loginfo(
+            "[livox_pc2_to_custom] %s -> %s (%s.msg, %s serialization)" %
+            (self.input_topic, self.output_topic, self.msg_pkg,
+             "fast numpy" if self.fast else "reference per-point"))
+        if not self.fast:
+            rospy.logwarn(
+                "[livox_pc2_to_custom] message definition does not match the "
+                "known CustomMsg layout; using the slower per-point path")
 
     @staticmethod
     def _load_messages(pkg):
@@ -66,6 +166,52 @@ class LivoxPc2ToCustom(object):
                 "~custom_msg_pkg to the package FAST-LIO2 was compiled "
                 "against." % (pkg, exc))
         return CustomMsg, CustomPoint
+
+    def _make_header(self, msg):
+        header = Header()
+        header.seq = self.seq
+        header.stamp = msg.header.stamp
+        header.frame_id = (self.frame_override or msg.header.frame_id)
+        return header
+
+    # -- reference path (one Python CustomPoint object per point) ---------
+    def _build_message(self, header, timebase, count, point_bytes_arrays):
+        (offset_time, x, y, z, reflectivity, tag, line) = point_bytes_arrays
+        out = self.CustomMsg()
+        out.header = header
+        out.timebase = np.uint64(timebase)
+        out.point_num = np.uint32(count)
+        out.lidar_id = np.uint8(0)
+        out.rsvd = [0, 0, 0]
+        xs = x.tolist()
+        ys = y.tolist()
+        zs = z.tolist()
+        offsets = offset_time.tolist()
+        refl = reflectivity.tolist()
+        tags = tag.tolist()
+        lines = line.tolist()
+        Point = self.CustomPoint
+        points = [None] * count
+        for i in xrange(count):
+            point = Point()
+            point.offset_time = offsets[i]
+            point.x = xs[i]
+            point.y = ys[i]
+            point.z = zs[i]
+            point.reflectivity = refl[i]
+            point.tag = tags[i]
+            point.line = lines[i]
+            points[i] = point
+        out.points = points
+        return out
+
+    # -- fast path --------------------------------------------------------
+    def _build_raw(self, header, timebase, count, point_bytes_arrays):
+        blob = points_to_bytes(*point_bytes_arrays)
+        payload = build_payload(header, timebase, count, blob)
+        message = rospy.AnyMsg()
+        message._buff = payload
+        return message
 
     def _on_cloud(self, msg):
         fields = dict((f.name, f) for f in msg.fields)
@@ -125,18 +271,6 @@ class LivoxPc2ToCustom(object):
                      "check whether the timestamp field is absolute ns"
                      % (span_ns / 1e6))
 
-        out = self.CustomMsg()
-        out.header.stamp = msg.header.stamp
-        out.header.frame_id = (self.frame_override or msg.header.frame_id)
-        out.timebase = np.uint64(header_ns)
-        out.point_num = np.uint32(count)
-        out.lidar_id = np.uint8(0)
-        out.rsvd = [0, 0, 0]
-
-        # Vectorised field preparation: only the per-point message objects have
-        # to be built in Python (ROS 1 has no typed array of message structs).
-        # numpy scalar indexing/int()/min()/max() per point was the dominant
-        # cost (~90 ms per 20k-point scan); list conversion moves it into C.
         if "intensity" in names:
             raw = np.nan_to_num(np.asarray(cloud["intensity"],
                                            dtype=np.float32))
@@ -148,27 +282,18 @@ class LivoxPc2ToCustom(object):
         lines = (np.asarray(cloud["line"], dtype=np.uint8) if "line" in names
                  else np.zeros(count, dtype=np.uint8))
 
-        xs = cloud["x"].tolist()
-        ys = cloud["y"].tolist()
-        zs = cloud["z"].tolist()
-        offsets = offsets.tolist()
-        reflectivity = reflectivity.tolist()
-        tags = tags.tolist()
-        lines = lines.tolist()
+        x = np.asarray(cloud["x"], dtype=np.float32)
+        y = np.asarray(cloud["y"], dtype=np.float32)
+        z = np.asarray(cloud["z"], dtype=np.float32)
+        offset_u32 = offsets.astype(np.uint32)
 
-        Point = self.CustomPoint
-        points = [None] * count
-        for i in xrange(count):
-            point = Point()
-            point.offset_time = offsets[i]
-            point.x = xs[i]
-            point.y = ys[i]
-            point.z = zs[i]
-            point.reflectivity = reflectivity[i]
-            point.tag = tags[i]
-            point.line = lines[i]
-            points[i] = point
-        out.points = points
+        self.seq += 1
+        header = self._make_header(msg)
+        arrays = (offset_u32, x, y, z, reflectivity, tags, lines)
+        if self.fast:
+            out = self._build_raw(header, header_ns, count, arrays)
+        else:
+            out = self._build_message(header, header_ns, count, arrays)
         self.publisher.publish(out)
 
         self.frame_count += 1

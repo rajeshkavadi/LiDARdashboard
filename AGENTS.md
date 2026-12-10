@@ -2,6 +2,50 @@
 
 Snapshot of the work done on this repo so far. Written 2026-11-18.
 
+> **CURRENT IMPLEMENTATION — 2026-12-09 (read this first; it supersedes any
+> older section below that still mentions PDAL, SMRF, DTM or ground
+> classification).**
+>
+> * The surface product is a **DSM only**. `webapp/dem_service.py` uses NumPy
+>   only: trajectory corridor → 0.3 m voxel neighbourhood noise filter → 3rd
+>   highest z per 0.5 m cell per batch → **rolling median of the last three
+>   independent observations**, published after the **first** batch
+>   (`--min-cell-hits 1`). There is **no** PDAL, SMRF, `GroundClassifier`,
+>   halo, `pdal_failures` gate or `ground_points.pcd`. Do not reintroduce them.
+> * `--max-jump` is **0 (off)** by default. A surface may rise without limit
+>   (wall → roofline); if set, it only rejects implausible *downward* steps.
+>   `--pit-depth`/`--spike-height` are supplementary diagnostics, not
+>   acceptance metrics — use `tools/eval_dsm.py` (ground-plane violation,
+>   trajectory height, ghost field) for acceptance.
+> * The exporter stores each 20 m tile as a **sorted int64 array** of packed
+>   voxel keys (`slam_voxel.VoxelIndex`, `searchsorted` + `np.insert`), not a
+>   Python set. Capacity `~max_voxels` defaults to **4,000,000** (~32 MB); on
+>   reaching it the node logs a warning once and stops adding voxels (bounded,
+>   never silent).
+> * `livox_pc2_to_custom.py` publishes **pre-serialized** CustomMsg bytes via
+>   `rospy.AnyMsg` (19 bytes/point, numpy), validated byte-for-byte against the
+>   generated genpy serializer (`tests/test_converter.py`). It falls back to
+>   the per-point path if the imported message layout is not the known one.
+>   Advertised type/md5 stay `livox_ros_driver/CustomMsg`; `xfer_format=0` is
+>   unchanged.
+> * FAST-LIO2's Release build fix is tracked as
+>   `patches/fast_lio_release.patch` (upstream `7cc4175`), because
+>   `slam_ws/src/FAST_LIO` is not a submodule of this repo.
+> * Canonical run: `SLAM_BACKEND=fastlio2 ./scripts/start_all.sh --bag <bag>`
+>   (or `--file <session-folder>`, or `sudo ./scripts/start_all.sh --live`).
+>   Without `SLAM_BACKEND=fastlio2` the drifting `builtin` ICP backend runs,
+>   which is the documented cause of a "tornado" map (README §11.1).
+> * Frames: `/cloud_registered`, `/Odometry`, `/path` are in **`camera_init`**
+>   (TF `camera_init` → `body`). RViz *Fixed Frame* must be `camera_init`.
+> * Tests: `python3 -m unittest tests.test_dsm tests.test_slam_voxel
+>   tests.test_eval_dsm -v`, `python2 tests/test_converter.py -v` (ROS +
+>   workspace sourced), `python2 tests/test_loop_closure.py -v`.
+> * GeoTIFF: `tifffile==2020.9.3` (pinned in `requirements.txt`; last version
+>   that supports Python 3.6). Export failures are logged and exposed as
+>   `dem.geotiff_error` in `/api/status`, never swallowed.
+> * Bytecode is untracked (`*.pyc` removed from the index; `vendor/py2/**` is
+>   exempt so the vendored scipy wheel stays intact).
+
 ## What this project is
 
 A **read-only** web dashboard for a Livox Mid-360 LiDAR:
@@ -2781,3 +2825,217 @@ bash -n scripts/*.sh
   would require rebuilding FAST-LIO2 against `livox_ros_driver2` and a
   PointCloud2 adapter for the dashboard/recorder.
 - Laptop/Nano parity and hardware setup were not touched.
+
+---
+
+# 2026-12-09 (evening) — WORK IN PROGRESS: DSM/exporter/converter review task
+
+**Status: code complete and unit-tested; the DSM A/B evaluation is half done and
+one interpretation question is open. Nothing is committed or pushed.** This
+section is the resume point for tomorrow. The "CURRENT IMPLEMENTATION" block at
+the top of this file is already updated and is authoritative for the new
+defaults.
+
+## What was implemented (all uncommitted, in the working tree)
+
+1. `webapp/dem_service.py` — DSM only, NumPy only (no PDAL/SMRF/ground
+   classification):
+   - `DemGrid` keeps a rolling window of the last **three** independent
+     observations per cell and publishes their **median**
+     (`aggregation: "median3"`); `--min-cell-hits` default **1**;
+     `--max-jump` default **0 (off)**, and if set it only rejects *downward*
+     steps (a roof may rise without limit).
+   - `pit_spike_report` is now a **diagnostic only**: `--pit-max-hits` default
+     **0 = never mask**. Masking low cells was silently deleting most of the
+     real ground once cells are single-observation (it erased 9,495 of 14,237
+     cells in the Gate A run). `pit_ratio`/`spike_ratio` are still reported.
+   - Flush race fixed (`self.dirty` re-checked inside the lock) — this was the
+     intermittent `flush failed: 'NoneType' object is not subscriptable`.
+     `traceback.print_exc()` added to `worker_loop`.
+   - GeoTIFF: `tifffile` ImportError raises with an install hint; export
+     failures are logged and exposed as `dem.geotiff_error` /
+     `dem.geotiff_written_at` in `/api/status` and `dem_meta.json`.
+2. `slam_ws/.../slam_voxel.py` — `VoxelIndex`: per-tile **sorted int64** key
+   arrays, `searchsorted` membership, `np.insert` merge (no re-sort per voxel),
+   `remaining()`, `memory_bytes()`, one-shot `capacity_hit`.
+   `DEFAULT_MAX_VOXELS = 4,000,000` (~32 MB of keys).
+3. `slam_ws/.../slam_web_bridge.py` — uses `VoxelIndex`; logs a one-shot
+   `rospy.logwarn` when the capacity is reached (no silent drop); stats line
+   reports `keys=..MB capacity=..`.
+4. `slam_ws/.../livox_pc2_to_custom.py` — fast path publishes **pre-serialized**
+   CustomMsg bytes through `rospy.AnyMsg._buff` (19 B/point, numpy), validated
+   against the generated genpy serializer at startup (`_slot_types`), with the
+   per-point path as fallback. Advertised type/md5 unchanged
+   (`livox_ros_driver/CustomMsg`), `xfer_format=0` unchanged.
+5. `webapp/app.py` + `webapp/map_hub.py` — new `/api/map/export.trajectory`
+   CSV (x,y,z) so a finished run can be evaluated offline.
+6. New tools: `tools/eval_dsm.py` (acceptance evaluation: ground-plane
+   violation, trajectory height with canopy separated, ghost cells, coverage,
+   per-stage timing, memory, plots, JSON; `--legacy` reproduces the previous
+   aggregator), `tools/bench_converter.py`, `tools/bench_voxel.py`.
+7. `patches/fast_lio_release.patch` + `patches/README.md` — the FAST-LIO2
+   Release-build fix as a trackable patch (upstream `7cc4175`, blob
+   `5f91a33`), because `slam_ws/src/FAST_LIO` is not a submodule here.
+8. Tests: `tests/test_dsm.py` updated, new `tests/test_slam_voxel.py`,
+   `tests/test_eval_dsm.py`, `tests/test_converter.py` (py2 + ROS).
+9. `README.md` fully rewritten (DSM-only, architecture, patch, commands, RViz
+   `camera_init`, troubleshooting incl. the "tornado", tests/bench/eval,
+   limitations). `requirements.txt` pins `tifffile==2020.9.3`.
+10. Git housekeeping: 18 tracked `.pyc` removed with `git rm --cached`;
+    `.gitignore` rewritten (`*.pyc`, `__pycache__/`, `!vendor/py2/**`).
+
+## Verified today
+
+- `python3 -m unittest tests.test_dsm tests.test_slam_voxel tests.test_eval_dsm`
+  → **44 OK** (later 35 OK after the eval batching change; both green).
+- `python2 tests/test_converter.py` → **6/6 OK** (needs
+  `source /opt/ros/melodic/setup.bash` and
+  `source ~/pdal_dem/fastlio_ws/devel/setup.bash`).
+- `py_compile` (py2 + py3), `bash -n` on the scripts, `node --check` on
+  `app.js`/`dem_view.js` — clean.
+- Benchmarks (laptop, Python 2.7, 19,968-point scan): converter
+  **44.8 ms → 0.2 ms** (byte-identical output); voxel insert 2M keys:
+  set **+134 MB / 6.39 ms** per scan vs array **+25 MB (15.4 MB keys) /
+  4.58 ms**.
+- **Gate A with DSM, full 967.5 s bag** (`recording_204159`, isolated master
+  11312, `NO_TUNNEL=1 SLAM_BACKEND=fastlio2`, loop closure off):
+  9,667 FAST-LIO2 states / 967.0 s = **9.996 Hz**; end-to-start **0.067 m**
+  horizontal / **0.139 m** 3-D; gravity change **0.374°**, |g| 9.809; map
+  2,022,165 pts / 147 tiles / 0 dropped; DSM 14,382 cells, 289 batches,
+  flush p95 89.9 ms, publish latency p95 2.24 s, 0 GeoTIFF errors.
+  Artifacts: `/tmp/gateA_dsm/{map.pcd,traj.csv,current.tif,dem_meta.json}`,
+  `mat_pre.txt` in `~/pdal_dem/fastlio_ws/src/FAST_LIO/Log/`.
+  **Caveat:** the map/trajectory snapshot is at bag ≈840 s of 967 s.
+  **Honest note:** that run logged one intermittent
+  `dem.error = "flush failed: 'NoneType' object is not subscriptable"`
+  (the race now fixed); results are not invalidated but must be reported.
+- Re-ran a 218 s bag after the race fix (`/tmp/smoke2`): `dem.error: null`,
+  `geotiff_error: null`, **0** "flush failed", DSM 4,093 cells / 70 batches,
+  flush p95 79.7 ms. CPU (lifetime avg): fastlio 73.9 % (max 97.4, RSS 235 MB),
+  flask 20.6 %, exporter 4.1 %, dem 3.3 %, converter 2.9 %, rosbag 0.2 %.
+- Diagnostic probes (one-off scripts in `/tmp`, not part of the repo):
+  `/cloud_registered` really is the current scan (nearest raw point p50
+  0.09 m, p90 0.81 m at pose ≈ 0), and the converter's serialized CustomMsg
+  has the same point count as the raw cloud (+1 origin point). So the
+  exporter/converter do **not** corrupt geometry.
+
+## DSM A/B on the Gate A map (same input, same trajectory)
+
+`python3 tools/eval_dsm.py /tmp/gateA_dsm/map.pcd --trajectory
+/tmp/gateA_dsm/traj.csv --label corrected --out ~/lidar_dem_diagnostics/gateA_dsm`
+and the same with `--legacy --min-cell-hits 2 --max-jump 3.0 --label previous`.
+
+| metric | corrected (median3, min_hits 1, no jump gate) | previous (legacy, min_hits 2, max_jump 3) |
+| --- | --- | --- |
+| valid cells | 21,185 (89.5 % of raw) | 15,522 (65.6 % of raw) |
+| cells >1 m below the fitted plane | **0 (0.0 %)** | 0 (0.0 %) |
+| plane median offset | +8.81 m | +1.61 m |
+| trajectory delta median | **+11.13 m** | −1.05 m |
+| canopy / ground-like cells | 886 / 175 (ground-like median **−1.08 m**, p90 0.28) | 197 / 817 |
+| cells with x > 45 m | 3,595 | 2,377 |
+| batch time median / p95 | 9.3 / 50.1 ms | 92.0 / 125.5 ms |
+| grid memory | 1.5 MB | 0.7 MB (dict) |
+
+Interpretation so far (needs one more pass tomorrow): the walk is under trees,
+so a **DSM's** top surface near the path is the canopy (+11 m), and the
+trajectory metric is only meaningful on the `ground_like` subset, which gives
+**−1.08 m median / 0.28 m p90** — i.e. the correct sensor height. The previous
+config only looks "ground-like" because its `max_jump 3.0` gate rejected 45,004
+upward updates, which is exactly the behaviour the review asked to remove (it
+also blocks real roofs). The plane-violation criterion passes in both.
+
+## Pending for tomorrow (in order)
+
+1. **Finish the DSM A/B write-up** and decide whether the trajectory metric
+   should be reported only on `ground_like` cells (probably yes) — the current
+   `trajectory.delta_median` is canopy-dominated and misleading on its own.
+2. **Ghost-cell metric**: 3,595 cells at x > 45 m in this run vs 114 in the
+   2026-12-09 §14 report — the definitions/maps differ, so do not claim a
+   reduction. Decide a stable definition (e.g. cells >30 m from the path) and
+   recompute both configs.
+3. **Builtin-backend evidence for the "tornado"** (part D of the task): run
+   `SLAM_BACKEND=builtin` on the 218 s bag and show `/cloud_registered` z
+   climbing while `/Odometry` z stays flat (probe script pattern in
+   `/tmp/probe3.py` + `/tmp/run_probe.sh`, isolated master 11312). Then write
+   the exact commands, terminal order and the RViz `camera_init` note.
+4. **`claude_answers.md` §15** — append the full report (A–F: implemented
+   changes, performance, DSM comparison, tornado root cause, documentation,
+   remaining work) with PASS/FAIL/NOT RUN labels; §14 must stay intact.
+5. **Final diff review** (`git status`, `git diff`) and the A–F answer to the
+   user. Still **no commit, no push**.
+
+## Exact resume commands
+
+```bash
+cd /home/rajesh/rviz_web_app
+python3 -m unittest tests.test_dsm tests.test_slam_voxel tests.test_eval_dsm -v
+python3 tools/eval_dsm.py /tmp/gateA_dsm/map.pcd \
+  --trajectory /tmp/gateA_dsm/traj.csv --label corrected \
+  --out ~/lidar_dem_diagnostics/gateA_dsm
+python3 tools/eval_dsm.py /tmp/gateA_dsm/map.pcd \
+  --trajectory /tmp/gateA_dsm/traj.csv --label previous --legacy \
+  --min-cell-hits 2 --max-jump 3.0 --out ~/lidar_dem_diagnostics/gateA_dsm
+```
+
+Plots land in `~/lidar_dem_diagnostics/gateA_dsm/`
+(`dsm_top_view_*.png`, `dsm_3d_*.png`, `plane_offset_*.png`,
+`trajectory_delta_*.png`). All test ROS processes are stopped; ports
+5000/8765/8766/11312 are free.
+
+---
+
+# 2026-12-10 — review close-out (DSM acceptance, Gate A with DSM, tornado docs)
+
+Status: **code + docs complete; nothing committed or pushed.** This closes the
+2026-12-09 "WORK IN PROGRESS" list except the optional live `builtin` tornado
+reproduction and Nano parity.
+
+## Done today
+
+- `tools/eval_dsm.py` now emits a **primary** block:
+  - plane violation (% valid cells >1 m below the fitted plane);
+  - trajectory height on `ground_like` cells only, with canopy (>2 m above the
+    path) counted separately; `delta_median` is supplementary and
+    canopy-inclusive;
+  - stable ghost field `ghost_cells_far` (valid cells >`--ghost-distance`, new
+    flag, default 30 m) plus the historical `ghost_cells_x_gt` (x > 45 m).
+- `tests/test_eval_dsm.py` updated (44 python3 tests pass).
+- Gate A re-run **with the DSM worker enabled** on `recording_204159`
+  (967.5 s, FAST-LIO2 Release, loop closure off): 9,671 states / 967.1 s =
+  **9.999 Hz**, cloud 9.96 fps, map 2,022,203 pts / 148 tiles / 0 dropped,
+  end-to-start **0.0707 m horizontal / 0.1444 m 3-D**, gravity change
+  **0.5765°**, DSM 16,928 cells / 284 batches / flush p95 77.7 ms / publish p95
+  2.246 s, `error: null`, `geotiff_error: null`.
+- DSM A/B on that map (full JSON in `~/lidar_dem_diagnostics/gateA_dsm_run2/`):
+  corrected valid 21,070 (89.4 %) vs previous 15,846 (67.2 %); plane violation
+  **0.0 % both**; `ground_like` median −1.072 m / P90 0.445 m vs −1.087 / 0.479;
+  far ghost cells 1,413 (6.71 %) vs 516 (3.26 %). The corrected config publishes
+  more coverage and therefore more far cells — **no ghost-reduction claim**.
+  Batch p95 65.2 ms vs 75.1 ms.
+- `README.md` §11.1 expanded: canonical FAST-LIO2 command, five-terminal
+  `builtin` A/B reproduction, `watch` on `/Odometry`, RViz fixed frame
+  `camera_init`, and stop commands.
+- `claude_answers.md` §15 appended (A–G, PASS/FAIL/NOT RUN labels).
+
+## Pending (unchanged / optional)
+
+1. Live `builtin` tornado reproduction was **NOT RUN**; procedure is in
+   README §11.1. Everything else about the diagnosis is code/README-confirmed.
+2. Far-cell fraction is not reduced by the corrected aggregator; a deliberate
+   far-distance gate (or final-trajectory second pass) would be needed. Design
+   choice, not a regression.
+3. Canopy dominates near-path cells on this dataset (839/1,062); always report
+   the ground-like sample count with the median.
+4. Nano performance, live sensor and native `livox_ros_driver2` CustomMsg were
+   not tested. No Nano claims.
+5. `slam_ws/build` / `slam_ws/devel` are untouched; FAST-LIO2 for the runs came
+   from `~/pdal_dem/fastlio_ws` (Release, `livox_ros_driver`).
+6. `patches/fast_lio_release.patch` is still the tracked form of the Release
+   build fix (the submodule itself is not committed here).
+
+## Artefacts
+
+- `~/lidar_dem_diagnostics/gateA_dsm_run2/` — `map.pcd`, `traj.csv`,
+  `mat_pre.txt`, `dem_live/`, `api_status_final.json`, `status_timeline.log`,
+  `dsm_eval_{corrected,previous}.json`, 8 PNGs.
+- `/tmp/opencode/gateA/` — run log, sampler log, raw exports (temporary).

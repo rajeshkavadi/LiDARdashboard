@@ -237,6 +237,25 @@ def api_map_export_pcd():
         headers={"Content-Disposition": 'attachment; filename="global_map.pcd"'})
 
 
+@app.route("/api/map/export.trajectory")
+def api_map_export_trajectory():
+    """CSV of the accumulated SLAM trajectory (x,y,z in metres).
+
+    Used by ``tools/eval_dsm.py`` for the trajectory-based DSM validation and
+    by ``tools/export_run.py`` to snapshot a finished replay.
+    """
+    def generate():
+        yield "x,y,z\n"
+        for x, y, z in map_hub.iter_trajectory_xyz():
+            yield "%.4f,%.4f,%.4f\n" % (x, y, z)
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype="text/csv",
+        headers={"Content-Disposition":
+                 'attachment; filename="trajectory.csv"'})
+
+
 @app.route("/api/map/reset", methods=["POST"])
 def api_map_reset():
     payload = request.get_json(silent=True) or {}

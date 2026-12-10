@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""Offline DSM evaluation with the corrected acceptance metrics.
+
+Runs the real ``webapp/dem_service.py`` stages over a saved global map
+(``.pcd``) and scores the resulting surface against the walked trajectory and
+a fitted ground plane.  Nothing here writes to the dashboard.
+
+Primary acceptance metrics (2026-12-09 review):
+
+  1. ground-plane violation  - % of valid DSM cells more than 1 m **below** the
+     fitted ground plane.  Target: < 0.5 %.  This replaces the old
+     "5x5 neighbourhood median" pit ratio as the ghost detector: walls, kerbs
+     and vehicles legitimately differ from their neighbours, while a ghost
+     surface floats below the ground plane it should sit on.
+  2. trajectory height       - DSM elevation minus the trajectory elevation for
+     cells within 1 m of the path.  A hand-held sensor walks ~1.1-1.5 m above
+     the ground, so the median difference is expected near -1.1 .. -1.5 m.
+     Median and P90 are reported, never the maximum.  Canopy cells (DSM more
+     than 2 m above the path, i.e. tree/roof overhead) are counted and reported
+     separately.
+  3. ghost field             - the stable definition is the number of valid
+     cells farther than ``--ghost-distance`` (default 30 m) from the walked
+     path.  The historical x > 45 m count is still reported for comparison,
+     but it grows with map coverage and is not comparable across maps.
+
+Supplementary diagnostics (reported, not pass/fail): pit/spike ratios, coverage,
+per-stage timing, memory.
+
+Also reproduces the pre-fix configuration (``--legacy``: two-batch minimum,
+3 m upward jump gate, "median of estimate/previous/new") so the old and new
+settings can be compared on the same map.
+
+Usage:
+    python3 tools/eval_dsm.py MAP.pcd --trajectory traj.csv --out DIR
+    python3 tools/eval_dsm.py MAP.pcd --trajectory traj.csv --legacy \
+        --min-cell-hits 2 --max-jump 3.0 --out DIR --label config_a
+
+The default plane is the one fitted for ``recording_204159``
+(``~/lidar_dem_diagnostics/loop1``); pass ``--plane-normal``/``--plane-point``
+for another dataset.
+"""
+
+import argparse
+import json
+import os
+import struct
+import sys
+import time
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "webapp"))
+import dem_service  # noqa: E402
+
+# Ground plane fitted on recording_204159 (see claude_answers.md section 12).
+DEFAULT_PLANE_NORMAL = (0.0283, 0.0009, 0.9996)
+DEFAULT_PLANE_POINT = (16.117, -7.706, -1.1215)
+
+PCD_TYPES = {"F": "f", "I": "i", "U": "u"}
+
+
+# ---------------------------------------------------------------------------
+# I/O
+# ---------------------------------------------------------------------------
+def read_pcd(path):
+    """Read a PCD (binary or ascii) with at least x,y,z.  Returns (N,3)."""
+    with open(path, "rb") as handle:
+        header = {}
+        while True:
+            line = handle.readline()
+            if not line:
+                raise RuntimeError("unexpected EOF in PCD header: %s" % path)
+            text = line.decode("ascii", "replace").strip()
+            if not text or text.startswith("#"):
+                continue
+            key, _, value = text.partition(" ")
+            header[key.upper()] = value.strip()
+            if key.upper() == "DATA":
+                break
+        fields = header["FIELDS"].split()
+        sizes = [int(v) for v in header["SIZE"].split()]
+        types = header["TYPE"].split()
+        counts = [int(v) for v in header.get("COUNT", " ".join(
+            ["1"] * len(fields))).split()]
+        points = int(header["POINTS"])
+        data = header["DATA"]
+        names = []
+        formats = []
+        offsets = []
+        offset = 0
+        for name, size, kind, count in zip(fields, sizes, types, counts):
+            names.append(name)
+            formats.append("%s%d" % (PCD_TYPES[kind], size))
+            offsets.append(offset)
+            offset += size * count
+        dtype = np.dtype({"names": names, "formats": formats,
+                          "offsets": offsets, "itemsize": offset})
+        missing = [n for n in ("x", "y", "z") if n not in dtype.names]
+        if missing:
+            raise RuntimeError("PCD %s has no %s field" % (path, missing))
+        if data == "binary":
+            raw = handle.read()
+            cloud = np.frombuffer(raw, dtype=dtype, count=points)
+        elif data == "ascii":
+            rows = []
+            for line in handle:
+                values = line.split()
+                if len(values) >= 3:
+                    rows.append((float(values[0]), float(values[1]),
+                                 float(values[2])))
+            cloud = np.asarray(rows, dtype=np.float64)
+        else:
+            raise RuntimeError("unsupported PCD DATA mode: %s" % data)
+    xyz = np.column_stack((cloud["x"], cloud["y"], cloud["z"]))
+    return np.ascontiguousarray(xyz, dtype=np.float64)
+
+
+def load_trajectory(path, fmt="auto"):
+    """Read an x,y,z trajectory from CSV or a FAST-LIO2 ``mat_pre.txt``."""
+    rows = []
+    with open(path, "r") as handle:
+        for line in handle:
+            text = line.strip()
+            if not text or text.startswith("#"):
+                continue
+            parts = text.replace(",", " ").split()
+            try:
+                rows.append([float(v) for v in parts])
+            except ValueError:
+                continue          # header line
+    if not rows:
+        raise RuntimeError("no numeric rows in trajectory file: %s" % path)
+    width = min(len(row) for row in rows)
+    data = np.asarray([row[:width] for row in rows], dtype=np.float64)
+    if fmt == "auto":
+        fmt = "matpre" if width >= 24 else "xyz"
+    if fmt == "matpre":
+        # time, euler(3), position(3), ...
+        return data[:, 4:7]
+    return data[:, 0:3]
+
+
+# ---------------------------------------------------------------------------
+# Pre-fix aggregation, reproduced for the A/B comparison only
+# ---------------------------------------------------------------------------
+class LegacyAggregator(object):
+    """The pre-2026-12-09 DemGrid.aggregate, ported verbatim to a dict.
+
+    Two independent batches before a cell is published, a 3 m jump gate that
+    also blocked legitimate upward changes, and a "median" built from the
+    current estimate, the last accepted value and the new one.
+    """
+
+    def __init__(self, resolution, min_hits=2, max_jump=3.0):
+        self.resolution = float(resolution)
+        self.min_hits = int(min_hits)
+        self.max_jump = float(max_jump)
+        self.cells = {}          # (ix, iy) -> [estimate, previous, hits, batch]
+        self.outliers = 0
+
+    def aggregate(self, xs, ys, elevation, batch_id):
+        ix = np.floor(np.asarray(xs) / self.resolution).astype(np.int64)
+        iy = np.floor(np.asarray(ys) / self.resolution).astype(np.int64)
+        for cx, cy, z in zip(ix.tolist(), iy.tolist(),
+                             np.asarray(elevation).tolist()):
+            key = (cx, cy)
+            state = self.cells.get(key)
+            if state is None:
+                self.cells[key] = [z, z, 1, batch_id]
+                continue
+            estimate, previous, hits, last_batch = state
+            if last_batch == batch_id:
+                continue
+            median = float(np.median([estimate, previous, z]))
+            if hits >= self.min_hits and abs(z - estimate) > self.max_jump:
+                self.outliers += 1
+                state[3] = batch_id
+                continue
+            state[0] = median
+            state[1] = z
+            state[2] = hits + 1
+            state[3] = batch_id
+
+    def raster(self):
+        if not self.cells:
+            return np.zeros((0, 0), np.float32), np.zeros((0, 0), bool), (0, 0)
+        keys = np.asarray(list(self.cells.keys()), dtype=np.int64)
+        values = np.asarray([v[0] for v in self.cells.values()],
+                            dtype=np.float32)
+        hits = np.asarray([v[2] for v in self.cells.values()], dtype=np.int32)
+        ix = keys[:, 0] - keys[:, 0].min()
+        iy = keys[:, 1] - keys[:, 1].min()
+        height = int(iy.max()) + 1
+        width = int(ix.max()) + 1
+        raster = np.full((height, width), np.nan, dtype=np.float32)
+        valid = np.zeros((height, width), dtype=bool)
+        raster[iy, ix] = values
+        valid[iy, ix] = hits >= self.min_hits
+        origin = (float(keys[:, 0].min()) * self.resolution,
+                  float(keys[:, 1].min()) * self.resolution)
+        return raster, valid, origin
+
+
+# ---------------------------------------------------------------------------
+# Staged pipeline (same calls as DemService.flush, with per-stage timing)
+# ---------------------------------------------------------------------------
+class StageTimers(object):
+    def __init__(self):
+        self.samples = {}
+
+    def wrap(self, name, function):
+        def timed(*args, **kwargs):
+            started = time.time()
+            try:
+                return function(*args, **kwargs)
+            finally:
+                self.samples.setdefault(name, []).append(
+                    (time.time() - started) * 1000.0)
+        return timed
+
+    def summary(self):
+        out = {}
+        for name, values in self.samples.items():
+            ordered = np.sort(np.asarray(values, dtype=np.float64))
+            out[name] = {"median": float(np.median(ordered)),
+                         "p95": float(ordered[int(0.95 * (ordered.size - 1))])}
+        return out
+
+
+def run_pipeline(points, args, trajectory, legacy=False):
+    timers = StageTimers()
+    corridor = dem_service.TrajectoryCorridor(args.corridor_radius,
+                                             args.corridor_cell)
+    corridor.add(trajectory)
+    if legacy:
+        grid = LegacyAggregator(args.resolution, args.min_cell_hits,
+                                args.max_jump)
+    else:
+        grid = dem_service.DemGrid(args.resolution, 0.0, 0.0,
+                                   min_hits=args.min_cell_hits,
+                                   max_jump=args.max_jump)
+    contains = timers.wrap("corridor", corridor.contains)
+    noise = timers.wrap("noise", dem_service.voxel_neighbour_mask)
+    elevation = timers.wrap("elev", dem_service.robust_cell_elevation)
+    aggregate = timers.wrap("aggregate", grid.aggregate)
+    pits = (None if legacy else timers.wrap("pits", grid.pit_spike_report))
+
+    # The live service receives ~20k-point batches and runs corridor -> noise
+    # -> elevation -> aggregation -> pits on each one, so the offline pass does
+    # exactly the same thing per batch.  Doing the corridor/noise pass over the
+    # whole cloud at once made those timings incomparable with the live worker
+    # (one 1.4 s call instead of ~100 x 15 ms) and changed the set of cells a
+    # batch could contain.
+    batch_points = args.batch_points
+    batch_times = []
+    pit_masked = 0
+    raw_cell_keys = []
+    noise_cell_keys = []
+    corridor_points = 0
+    for batch_id, start in enumerate(range(0, points.shape[0], batch_points),
+                                      start=1):
+        batch = points[start:start + batch_points]
+        began = time.time()
+        keep = contains(batch[:, 0], batch[:, 1])
+        batch = batch[keep]
+        corridor_points += int(batch.shape[0])
+        if batch.shape[0]:
+            raw_cell_keys.append(_cell_keys(batch, args.resolution))
+            batch = batch[noise(batch, args.voxel, args.min_neighbors)]
+            if batch.shape[0]:
+                noise_cell_keys.append(_cell_keys(batch, args.resolution))
+                cx, cy, cz = elevation(batch, args.resolution, 0.0, 0.0,
+                                       rank=args.cell_rank)
+                bbox = aggregate(cx, cy, cz, batch_id)
+                if pits is not None and bbox is not None:
+                    report = pits(bbox)
+                    if report:
+                        pit_masked += report["masked"]
+        batch_times.append((time.time() - began) * 1000.0)
+
+    raw_cells = _count_cells(raw_cell_keys)
+    noise_cells = _count_cells(noise_cell_keys)
+
+    if legacy:
+        values, valid, origin = grid.raster()
+    else:
+        values = grid.values
+        valid = grid.valid_mask()
+        origin = (grid.origin_x, grid.origin_y)
+    stats = timers.summary()
+    batch_times = np.sort(np.asarray(batch_times, dtype=np.float64))
+    stats["batch"] = {"median": float(np.median(batch_times)),
+                      "p95": float(batch_times[int(0.95 * (batch_times.size - 1))])}
+    memory = _grid_memory(grid, legacy)
+    return {
+        "values": values,
+        "valid": valid,
+        "origin": origin,
+        "resolution": args.resolution,
+        "stages": stats,
+        "raw_cells": int(raw_cells),
+        "noise_cells": int(noise_cells),
+        "published_cells": int(valid.sum()),
+        "pit_masked": int(pit_masked),
+        "memory_bytes": memory,
+        "outliers": int(getattr(grid, "outliers", 0)),
+        "batches": int(len(batch_times)),
+        "corridor_points": int(corridor_points),
+        "points": int(points.shape[0]),
+    }
+
+
+def _cell_keys(points, resolution):
+    """Unique (ix, iy) cell indices; N x 2 so ``np.unique(axis=0)`` works."""
+    if points.shape[0] == 0:
+        return np.zeros((0, 2), dtype=np.int64)
+    ix = np.floor(points[:, 0] / resolution).astype(np.int64)
+    iy = np.floor(points[:, 1] / resolution).astype(np.int64)
+    return np.column_stack((ix, iy))
+
+
+def _count_cells(chunks):
+    """Number of distinct (ix, iy) cells across per-batch key arrays."""
+    if not chunks:
+        return 0
+    keys = np.concatenate(chunks, axis=0)
+    return int(np.unique(keys, axis=0).shape[0])
+
+
+def _grid_memory(grid, legacy):
+    if legacy:
+        return int(len(grid.cells) * (3 * 8 + 4 + 8))
+    total = 0
+    for name in ("values", "hits", "history", "last_batch"):
+        array = getattr(grid, name, None)
+        if array is not None:
+            total += int(array.nbytes)
+    return total
+
+
+# ---------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------
+def cell_centres(valid, origin, resolution):
+    iy, ix = np.nonzero(valid)
+    x = origin[0] + (ix + 0.5) * resolution
+    y = origin[1] + (iy + 0.5) * resolution
+    return ix, iy, x, y
+
+
+def plane_violation(x, y, z, normal, point):
+    n = np.asarray(normal, dtype=np.float64)
+    n = n / np.linalg.norm(n)
+    signed = (x - point[0]) * n[0] + (y - point[1]) * n[1] + \
+        (z - point[2]) * n[2]
+    below = signed < -1.0
+    return signed, below
+
+
+def nearest_trajectory_index(traj_xy, pts_xy, chunk=32):
+    """Brute-force nearest trajectory point for each x/y (no scipy needed)."""
+    count = pts_xy.shape[0]
+    distance = np.empty(count, dtype=np.float64)
+    index = np.empty(count, dtype=np.int64)
+    for start in range(0, count, chunk):
+        block = pts_xy[start:start + chunk]
+        diff = block[:, None, :] - traj_xy[None, :, :]
+        squared = np.einsum("ijk,ijk->ij", diff, diff)
+        best = squared.argmin(axis=1)
+        distance[start:start + block.shape[0]] = np.sqrt(
+            squared[np.arange(block.shape[0]), best])
+        index[start:start + block.shape[0]] = best
+    return distance, index
+
+
+def trajectory_stats(x, y, z, trajectory, radius=1.0, distance=None,
+                     index=None):
+    """DSM-minus-trajectory statistics for cells within ``radius`` of the path.
+
+    ``delta_median`` includes canopy/roof cells and is therefore *not* the
+    headline number on a tree-lined walk.  The acceptance metric is
+    ``ground_like_median`` / ``ground_like_p90``: cells more than 2 m above the
+    walked path are classed as canopy and reported separately.
+
+    ``distance`` and ``index`` may be supplied when the caller already ran
+    ``nearest_trajectory_index`` over every valid cell.
+    """
+    if trajectory.shape[0] == 0 or x.size == 0:
+        return None
+    if distance is None or index is None:
+        distance, index = nearest_trajectory_index(
+            trajectory[:, :2], np.column_stack((x, y)))
+    near = distance <= radius
+    if not near.any():
+        return None
+    delta = z[near] - trajectory[index[near], 2]
+    canopy = delta > 2.0
+    ground_like = delta[~canopy]
+    return {
+        "cells": int(near.sum()),
+        "distance_max_m": float(distance[near].max()),
+        # Kept for compatibility; canopy-dominated, not the acceptance metric.
+        "delta_median": float(np.median(delta)),
+        "delta_p90": float(np.percentile(delta, 90)),
+        "delta_p10": float(np.percentile(delta, 10)),
+        "delta_min": float(delta.min()),
+        "delta_max": float(delta.max()),
+        "canopy_cells": int(canopy.sum()),
+        "ground_like_cells": int(ground_like.size),
+        "ground_like_median": (float(np.median(ground_like))
+                               if ground_like.size else None),
+        "ground_like_p90": (float(np.percentile(ground_like, 90))
+                            if ground_like.size else None),
+        "primary_delta_median": (float(np.median(ground_like))
+                                 if ground_like.size else None),
+        "primary_delta_p90": (float(np.percentile(ground_like, 90))
+                              if ground_like.size else None),
+        "note": ("PRIMARY values are ground_like_median / ground_like_p90. "
+                 "canopy = DSM more than 2 m above the walked path; those "
+                 "cells legitimately show a tree/roof surface and are "
+                 "excluded from the acceptance statistic. delta_median is the "
+                 "canopy-inclusive value and is only supplementary."),
+    }
+
+
+def evaluate(result, trajectory, args):
+    values = result["values"]
+    valid = result["valid"]
+    ix, iy, x, y = cell_centres(valid, result["origin"],
+                                 result["resolution"])
+    z = values[iy, ix]
+    signed, below = plane_violation(
+        x, y, z, args.plane_normal, args.plane_point)
+    valid_count = int(z.size)
+    plane_pct = float(below.sum()) * 100.0 / valid_count if valid_count else None
+    ghosts = int((x > args.ghost_x).sum())
+    # One nearest-pose pass serves both the near-path statistics and the
+    # distance-based ghost field.  Distance to the walked path is stable across
+    # maps, unlike an absolute x threshold whose count grows with coverage.
+    if trajectory.shape[0] and x.size:
+        distance, index = nearest_trajectory_index(
+            trajectory[:, :2], np.column_stack((x, y)))
+        far = distance > args.ghost_distance
+    else:
+        distance = index = None
+        far = np.zeros(x.shape[0], dtype=bool)
+    traj_stats = trajectory_stats(x, y, z, trajectory, args.traj_radius,
+                                  distance=distance, index=index)
+    far_cells = int(far.sum())
+    metrics = {
+        "valid_cells": valid_count,
+        "raw_cells": result["raw_cells"],
+        "noise_cells": result["noise_cells"],
+        "published_pct_raw": (100.0 * valid_count / result["raw_cells"]
+                              if result["raw_cells"] else None),
+        "published_pct_noise": (100.0 * valid_count / result["noise_cells"]
+                                if result["noise_cells"] else None),
+        "plane": {
+            "normal": list(args.plane_normal),
+            "point": list(args.plane_point),
+            "below_1m_cells": int(below.sum()),
+            "below_1m_pct": plane_pct,
+            "median_offset_m": float(np.median(signed)) if signed.size else None,
+            "p01_offset_m": float(np.percentile(signed, 1)) if signed.size else None,
+            "p99_offset_m": float(np.percentile(signed, 99)) if signed.size else None,
+        },
+        "trajectory": traj_stats,
+        # Kept for historical comparison with the 2026-12-09 report.
+        "ghost_cells_x_gt": {
+            "x": args.ghost_x,
+            "cells": ghosts,
+            "pct_of_valid": (100.0 * ghosts / valid_count
+                             if valid_count else None),
+        },
+        # The stable definition: cells farther than --ghost-distance from the
+        # walked path.  Independent of map extent / coverage growth.
+        "ghost_cells_far": {
+            "distance_m": args.ghost_distance,
+            "cells": far_cells,
+            "pct_of_valid": (100.0 * far_cells / valid_count
+                             if valid_count else None),
+        },
+        "ghost_cells": far_cells,
+        "ghost_cells_pct": (100.0 * far_cells / valid_count
+                            if valid_count else None),
+        "elevation": {
+            "min": float(np.nanmin(z)) if z.size else None,
+            "max": float(np.nanmax(z)) if z.size else None,
+        },
+        "primary": {
+            "plane_below_1m_pct": plane_pct,
+            "trajectory_ground_like_median": (
+                traj_stats["ground_like_median"] if traj_stats else None),
+            "trajectory_ground_like_p90": (
+                traj_stats["ground_like_p90"] if traj_stats else None),
+            "ghost_cells_far": far_cells,
+            "ghost_pct_far": (100.0 * far_cells / valid_count
+                              if valid_count else None),
+        },
+        "supplementary": {
+            "pit_ratio_pct": result.get("pit_ratio_pct"),
+            "spike_ratio_pct": result.get("spike_ratio_pct"),
+            "pit_masked": result["pit_masked"],
+            "outliers_rejected": result["outliers"],
+            "corridor_points": result["corridor_points"],
+            "points": result["points"],
+            "batches": result["batches"],
+        },
+        "timing_ms": result["stages"],
+        "memory_mb": result["memory_bytes"] / 1048576.0,
+    }
+    return metrics, (x, y, z, signed, below)
+
+
+# ---------------------------------------------------------------------------
+# Plots
+# ---------------------------------------------------------------------------
+def write_plots(metrics_arrays, trajectory, result, args, outdir, label):
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError as exc:      # pragma: no cover - optional dependency
+        sys.stderr.write("[eval_dsm] plots skipped: %s\n" % exc)
+        return []
+    x, y, z, signed, below = metrics_arrays[:5]
+    written = []
+    values = result["values"]
+    valid = result["valid"]
+    extent = (result["origin"][0],
+              result["origin"][0] + valid.shape[1] * result["resolution"],
+              result["origin"][1],
+              result["origin"][1] + valid.shape[0] * result["resolution"])
+    raster = np.where(valid, values, np.nan)
+
+    figure, axis = plt.subplots(figsize=(9, 8))
+    image = axis.imshow(raster, origin="lower", extent=extent,
+                        cmap="viridis", interpolation="nearest")
+    axis.plot(trajectory[:, 0], trajectory[:, 1], color="red", linewidth=0.8,
+              label="trajectory")
+    axis.set_title("DSM top view with trajectory (%s)" % label)
+    axis.set_xlabel("x [m]")
+    axis.set_ylabel("y [m]")
+    axis.set_aspect("equal")
+    axis.legend(loc="upper right", fontsize=8)
+    figure.colorbar(image, ax=axis, label="elevation [m]")
+    path = os.path.join(outdir, "dsm_top_view_%s.png" % label)
+    figure.savefig(path, dpi=110, bbox_inches="tight")
+    plt.close(figure)
+    written.append(path)
+
+    figure = plt.figure(figsize=(10, 8))
+    axis = figure.add_subplot(111, projection="3d")
+    step = max(1, x.size // 60000)
+    axis.scatter(x[::step], y[::step], z[::step], c=z[::step], s=0.6,
+                 cmap="viridis")
+    axis.plot(trajectory[:, 0], trajectory[:, 1], trajectory[:, 2],
+              color="red", linewidth=1.0)
+    axis.set_title("DSM 3D surface (%s)" % label)
+    axis.set_xlabel("x [m]")
+    axis.set_ylabel("y [m]")
+    axis.set_zlabel("z [m]")
+    path = os.path.join(outdir, "dsm_3d_%s.png" % label)
+    figure.savefig(path, dpi=100, bbox_inches="tight")
+    plt.close(figure)
+    written.append(path)
+
+    figure, axis = plt.subplots(figsize=(9, 8))
+    scatter = axis.scatter(x, y, c=signed, s=4, cmap="coolwarm",
+                           vmin=-1.0, vmax=1.0)
+    axis.scatter(x[below], y[below], facecolors="none", edgecolors="black",
+                 s=18, label="%d cells >1 m below plane" % int(below.sum()))
+    axis.plot(trajectory[:, 0], trajectory[:, 1], color="green", linewidth=0.8)
+    axis.set_title("Ground-plane offset (%s)" % label)
+    axis.set_xlabel("x [m]")
+    axis.set_ylabel("y [m]")
+    axis.set_aspect("equal")
+    axis.legend(loc="upper right", fontsize=8)
+    figure.colorbar(scatter, ax=axis, label="signed distance to plane [m]")
+    path = os.path.join(outdir, "plane_offset_%s.png" % label)
+    figure.savefig(path, dpi=110, bbox_inches="tight")
+    plt.close(figure)
+    written.append(path)
+
+    trajectory_stats = metrics_arrays[5] if len(metrics_arrays) > 5 else None
+    if trajectory_stats is not None and trajectory_stats.get("delta") is not None:
+        figure, axis = plt.subplots(figsize=(8, 5))
+        axis.hist(trajectory_stats["delta"], bins=80, color="#4477aa")
+        axis.axvline(trajectory_stats["median"], color="red",
+                     label="median %.2f m" % trajectory_stats["median"])
+        axis.set_title("DSM minus trajectory elevation, cells within %g m"
+                       % args.traj_radius)
+        axis.set_xlabel("elevation difference [m]")
+        axis.set_ylabel("cells")
+        axis.legend()
+        path = os.path.join(outdir, "trajectory_delta_%s.png" % label)
+        figure.savefig(path, dpi=110, bbox_inches="tight")
+        plt.close(figure)
+        written.append(path)
+    return written
+
+
+# ---------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("pcd")
+    parser.add_argument("--trajectory", required=True,
+                        help="CSV x,y,z or FAST-LIO2 mat_pre.txt")
+    parser.add_argument("--trajectory-format", default="auto",
+                        choices=("auto", "xyz", "matpre"))
+    parser.add_argument("--out", default="dsm_eval")
+    parser.add_argument("--label", default="config")
+    parser.add_argument("--resolution", type=float, default=0.5)
+    parser.add_argument("--corridor-radius", type=float, default=30.0)
+    parser.add_argument("--corridor-cell", type=float, default=5.0)
+    parser.add_argument("--voxel", type=float, default=0.3)
+    parser.add_argument("--min-neighbors", type=int, default=3)
+    parser.add_argument("--cell-rank", type=int, default=3)
+    parser.add_argument("--batch-points", type=int, default=20000)
+    parser.add_argument("--min-cell-hits", type=int, default=1)
+    parser.add_argument("--max-jump", type=float, default=0.0)
+    parser.add_argument("--legacy", action="store_true",
+                        help="reproduce the pre-2026-12-09 aggregation")
+    parser.add_argument("--ghost-x", type=float, default=45.0)
+    parser.add_argument("--ghost-distance", type=float, default=30.0,
+                        help="stable ghost definition: valid cells farther "
+                             "than this distance from the walked path")
+    parser.add_argument("--traj-radius", type=float, default=1.0)
+    parser.add_argument("--plane-normal", type=float, nargs=3,
+                        default=list(DEFAULT_PLANE_NORMAL))
+    parser.add_argument("--plane-point", type=float, nargs=3,
+                        default=list(DEFAULT_PLANE_POINT))
+    parser.add_argument("--no-plots", action="store_true")
+    args = parser.parse_args()
+
+    if not os.path.isdir(args.out):
+        os.makedirs(args.out)
+    started = time.time()
+    points = read_pcd(args.pcd)
+    trajectory = load_trajectory(args.trajectory, args.trajectory_format)
+    result = run_pipeline(points, args, trajectory, legacy=args.legacy)
+    metrics, arrays = evaluate(result, trajectory, args)
+    metrics["config"] = {
+        "label": args.label,
+        "legacy_aggregation": bool(args.legacy),
+        "min_cell_hits": args.min_cell_hits,
+        "max_jump": args.max_jump,
+        "resolution": args.resolution,
+    }
+    metrics["input"] = {"pcd": os.path.abspath(args.pcd),
+                        "trajectory": os.path.abspath(args.trajectory),
+                        "points": int(points.shape[0]),
+                        "poses": int(trajectory.shape[0])}
+    metrics["elapsed_s"] = time.time() - started
+    if not args.no_plots:
+        delta_holder = {"delta": None, "median": None}
+        # Recompute the near-path delta for the histogram.
+        distance, index = nearest_trajectory_index(
+            trajectory[:, :2], np.column_stack((arrays[0], arrays[1])))
+        near = distance <= args.traj_radius
+        delta_holder["delta"] = arrays[2][near] - trajectory[index[near], 2]
+        delta_holder["median"] = float(np.median(delta_holder["delta"]))
+        metrics["plots"] = write_plots(arrays + (delta_holder,), trajectory,
+                                       result, args, args.out, args.label)
+    with open(os.path.join(args.out, "dsm_eval_%s.json" % args.label),
+              "w") as handle:
+        json.dump(metrics, handle, indent=2)
+    print(json.dumps(metrics, indent=2))
+
+
+if __name__ == "__main__":
+    main()

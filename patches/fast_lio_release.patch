@@ -1,0 +1,19 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5f91a33..775c4c7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,7 +1,13 @@
+ cmake_minimum_required(VERSION 2.8.3)
+ project(fast_lio)
+ 
+-SET(CMAKE_BUILD_TYPE "Debug")
++# Upstream hardcoded Debug, so -DCMAKE_BUILD_TYPE=Release was silently ignored.
++# Respect an explicit value; default to Release for the live mapping node.
++# (-O3 is already in CMAKE_CXX_FLAGS, so this mainly drops -g and enables
++# -DNDEBUG; both are much faster than a Debug build of the same sources.)
++IF(NOT CMAKE_BUILD_TYPE)
++  SET(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
++ENDIF()
+ 
+ ADD_COMPILE_OPTIONS(-std=c++14 )
+ ADD_COMPILE_OPTIONS(-std=c++14 )

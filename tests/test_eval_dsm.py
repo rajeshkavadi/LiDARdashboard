@@ -179,6 +179,100 @@ class GhostMetricTest(unittest.TestCase):
         self.assertAlmostEqual(metrics["ghost_cells_far"]["distance_m"], 12.0)
 
 
+class ReferencePlaneTest(unittest.TestCase):
+
+    def _trajectory(self, z=None, n=40, flatten=False):
+        x = np.linspace(0.0, 20.0, n)
+        # A real walk spans two horizontal directions; a straight line does not
+        # determine a plane, so the default path curves gently.
+        y = np.zeros(n) if flatten else 1.5 * np.sin(x / 3.0)
+        if z is None:
+            z = np.zeros(n)
+        return np.column_stack((x, y, z))
+
+    def test_plane_fit_recovers_a_known_tilt(self):
+        trajectory = self._trajectory(flatten=True)
+        trajectory[:, 2] = 0.1 * trajectory[:, 0]
+        plane, reason = eval_dsm.fit_trajectory_plane(
+            trajectory, allow_collinear=True)
+        self.assertIsNone(reason)
+        self.assertAlmostEqual(plane["coefficients"][0], 0.1, places=6)
+        self.assertAlmostEqual(plane["coefficients"][1], 0.0, places=6)
+        self.assertLess(plane["rms_m"], 1e-6)
+
+    def test_collinear_path_does_not_define_a_plane(self):
+        plane, reason = eval_dsm.fit_trajectory_plane(
+            self._trajectory(flatten=True))
+        self.assertIsNone(plane)
+        self.assertIn("rank 2", reason)
+
+    def test_non_planar_trajectory_is_rejected(self):
+        z = np.concatenate((np.zeros(20), np.full(20, 5.0)))
+        plane, reason = eval_dsm.fit_trajectory_plane(
+            self._trajectory(z=z), max_rms=0.25)
+        self.assertIsNone(plane)
+        self.assertIn("not planar", reason)
+
+    def test_too_few_poses_is_rejected(self):
+        plane, reason = eval_dsm.fit_trajectory_plane(np.zeros((3, 3)))
+        self.assertIsNone(plane)
+        self.assertIn("too_few_poses", reason)
+
+    def test_classification_and_percentiles_use_every_near_cell(self):
+        trajectory = self._trajectory(flatten=True)
+        plane, _reason = eval_dsm.fit_trajectory_plane(trajectory,
+                                                      allow_collinear=True)
+        # 8 below (-1.0), 6 within (+/-0.2), 6 above (+1.0), all on the path.
+        residuals = np.concatenate((np.full(8, -1.0), np.full(6, 0.2),
+                                    np.full(6, 1.0)))
+        x = np.linspace(0.0, 20.0, residuals.size)
+        y = np.zeros(x.size)
+        stats = eval_dsm.reference_plane_stats(
+            x, y, residuals, trajectory, plane)
+        self.assertEqual(stats["sample_cells"], 20)
+        self.assertEqual(stats["below"]["cells"], 8)
+        self.assertEqual(stats["within"]["cells"], 6)
+        self.assertEqual(stats["above"]["cells"], 6)
+        self.assertAlmostEqual(stats["below"]["pct"], 40.0)
+        # No cell is dropped by elevation: sample == below + within + above.
+        self.assertEqual(stats["sample_cells"],
+                         stats["below"]["cells"] + stats["within"]["cells"]
+                         + stats["above"]["cells"])
+        self.assertEqual(stats["excluded"]["reasons"]["elevation_filter"],
+                         "none - no cell is dropped by elevation")
+        self.assertAlmostEqual(stats["within"]["median_residual_m"], 0.2,
+                               places=6)
+        self.assertAlmostEqual(stats["within"]["abs_dev_p90_m"], 0.0, places=6)
+        self.assertTrue(stats["targets"]["below_pass"] is False)
+        self.assertFalse(stats["absolute_accuracy"])
+        self.assertEqual(stats["claim"],
+                         "trajectory-relative surface consistency")
+
+    def test_cells_outside_the_radius_are_not_samples(self):
+        trajectory = self._trajectory(flatten=True)
+        plane, _reason = eval_dsm.fit_trajectory_plane(trajectory,
+                                                      allow_collinear=True)
+        x = np.asarray([0.0, 500.0])
+        y = np.zeros(2)
+        stats = eval_dsm.reference_plane_stats(x, y, np.zeros(2), trajectory,
+                                               plane)
+        self.assertEqual(stats["sample_cells"], 1)
+
+    def test_band_is_configurable(self):
+        trajectory = self._trajectory(flatten=True)
+        plane, _reason = eval_dsm.fit_trajectory_plane(trajectory,
+                                                      allow_collinear=True)
+        x = np.linspace(0.0, 20.0, 10)
+        y = np.zeros(10)
+        z = np.full(10, 0.5)
+        tight = eval_dsm.reference_plane_stats(x, y, z, trajectory, plane,
+                                               band=0.3)
+        loose = eval_dsm.reference_plane_stats(x, y, z, trajectory, plane,
+                                               band=1.0)
+        self.assertEqual(tight["within"]["cells"], 0)
+        self.assertEqual(loose["within"]["cells"], 10)
+
+
 class PcdRoundTripTest(unittest.TestCase):
 
     def setUp(self):

@@ -121,3 +121,142 @@ fastlio2_find_workspace() {
   done < <(fastlio2_workspace_candidates "$repo_root")
   return 1
 }
+
+# ---------------------------------------------------------------------------
+# Strict resolution for the validated (live/mapping) path
+# ---------------------------------------------------------------------------
+# An explicitly configured workspace is authoritative: it is either used or the
+# run stops.  Silently falling through to discovery when FASTLIO_WS is wrong
+# would run a *different* binary than the operator asked for, which is exactly
+# the class of problem this resolver exists to prevent.
+#
+# Sets FASTLIO_RESOLVED_WS, FASTLIO_RESOLVED_SOURCE (FASTLIO_WS, LIVOX_WS or
+# auto) and FASTLIO_RESOLVE_ERROR, and returns 1 on failure.
+fastlio2_resolve() {
+  local repo_root="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+  local ws src
+  FASTLIO_RESOLVED_WS=""
+  FASTLIO_RESOLVED_SOURCE=""
+  FASTLIO_RESOLVE_ERROR=""
+
+  for src in FASTLIO_WS LIVOX_WS; do
+    [ -n "${!src+set}" ] || continue
+    ws="${!src}"
+    if [ -z "$ws" ]; then
+      FASTLIO_RESOLVE_ERROR="$src is set but empty; unset it to use automatic discovery, or point it at a catkin workspace"
+      return 1
+    fi
+    ws="$(fastlio2_expand_home "$ws")"
+    ws="${ws%/}"
+    if [ ! -d "$ws" ]; then
+      FASTLIO_RESOLVE_ERROR="$src=$ws does not exist"
+      return 1
+    fi
+    if [ ! -x "$ws/devel/lib/fast_lio/fastlio_mapping" ]; then
+      FASTLIO_RESOLVE_ERROR="$src=$ws has no executable devel/lib/fast_lio/fastlio_mapping (build it: cd $ws && source /opt/ros/melodic/setup.bash && catkin_make && source devel/setup.bash)"
+      return 1
+    fi
+    if [ ! -f "$ws/devel/setup.bash" ]; then
+      FASTLIO_RESOLVE_ERROR="$src=$ws has no devel/setup.bash (unfinished build)"
+      return 1
+    fi
+    FASTLIO_RESOLVED_WS="$ws"
+    FASTLIO_RESOLVED_SOURCE="$src"
+    return 0
+  done
+
+  if ws="$(fastlio2_find_workspace "$repo_root")"; then
+    FASTLIO_RESOLVED_WS="$ws"
+    FASTLIO_RESOLVED_SOURCE="auto"
+    return 0
+  fi
+  FASTLIO_RESOLVE_ERROR="no FAST-LIO2 build found in any checked workspace"
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Build configuration (Release vs Debug)
+# ---------------------------------------------------------------------------
+# The cache is *not* authoritative here: upstream FAST_LIO calls
+# SET(CMAKE_BUILD_TYPE "Debug") unconditionally, which shadows the cache value
+# while the effective compiler flags are what the binary was actually built
+# with.  The effective flags in build/<pkg>/CMakeFiles/<target>.dir/flags.make
+# are the ground truth.
+fastlio2_flags_file() {
+  local ws="${1%/}" f
+  for f in "$ws/build/FAST_LIO/CMakeFiles/fastlio_mapping.dir/flags.make" \
+           "$ws/build/fast_lio/CMakeFiles/fastlio_mapping.dir/flags.make"; do
+    if [ -f "$f" ]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  f=$(find "$ws/build" -maxdepth 4 -type f -name flags.make \
+        -path '*fastlio_mapping.dir*' 2>/dev/null | head -n 1)
+  [ -n "$f" ] && printf '%s\n' "$f"
+}
+
+# release | debug | unverified, from the effective compile flags.
+#
+# release  : -DNDEBUG present (asserts off), i.e. a real Release build.
+# debug    : -g (debug info) without -DNDEBUG.
+# unverified: neither, e.g. the upstream hardcoded Debug config on a machine
+#             where -O3 from CMAKE_CXX_FLAGS lands but -g0/-O2 overwrite it.
+#             Not provably Release, so the validated path refuses it.
+fastlio2_build_type() {
+  local ws="${1%/}" flags="" tok
+  local f debug=0
+  f="$(fastlio2_flags_file "$ws")"
+  [ -n "$f" ] && flags=$(sed -n 's/^CXX_FLAGS *= *//p' "$f" | head -n 1)
+  if [ -z "$flags" ]; then
+    printf 'unverified\n'
+    return 0
+  fi
+  case " $flags " in
+    *" -DNDEBUG "*) printf 'release\n'; return 0 ;;
+  esac
+  for tok in $flags; do
+    case "$tok" in
+      -g0|-g0\ *|-gsplit-dwarf) ;;          # explicitly no debug info
+      -g|-g[1-9]|-ggdb*|-gdwarf*) debug=1 ;;
+    esac
+  done
+  if [ "$debug" = 1 ]; then
+    printf 'debug\n'
+  else
+    printf 'unverified\n'
+  fi
+}
+
+# guarded | hardcoded-debug | missing
+fastlio2_source_cmake_state() {
+  local ws="${1%/}" cmake="${1%/}/src/FAST_LIO/CMakeLists.txt"
+  [ -f "$cmake" ] || { printf 'missing\n'; return 0; }
+  if grep -Eqi '^[[:space:]]*if[[:space:]]*\([[:space:]]*not[[:space:]]+CMAKE_BUILD_TYPE' "$cmake"; then
+    printf 'guarded\n'
+    return 0
+  fi
+  if grep -Eqi '^[[:space:]]*SET[[:space:]]*\([[:space:]]*CMAKE_BUILD_TYPE[[:space:]]+"?Debug' "$cmake"; then
+    printf 'hardcoded-debug\n'
+    return 0
+  fi
+  printf 'other\n'
+}
+
+# key=value lines describing the build; used by --check and the startup log.
+fastlio2_build_report() {
+  local ws="${1%/}" cache="${1%/}/build/CMakeCache.txt" flags_file bin
+  bin="$ws/devel/lib/fast_lio/fastlio_mapping"
+  flags_file="$(fastlio2_flags_file "$ws")"
+  printf 'workspace=%s\n' "$ws"
+  printf 'binary=%s\n' "$bin"
+  printf 'binary_mtime=%s\n' "$(date -r "$bin" '+%Y-%m-%d %H:%M' 2>/dev/null || echo unknown)"
+  printf 'build_type=%s\n' "$(fastlio2_build_type "$ws")"
+  printf 'cache_build_type=%s\n' \
+    "$(sed -n 's/^CMAKE_BUILD_TYPE:STRING=//p' "$cache" 2>/dev/null | head -n 1)"
+  printf 'flags_file=%s\n' "${flags_file:-none}"
+  printf 'ndebug=%s\n' \
+    "$(sed -n 's/^CXX_FLAGS *= *//p' "$flags_file" 2>/dev/null | grep -q -- -DNDEBUG && echo yes || echo no)"
+  printf 'source_cmake=%s\n' "$(fastlio2_source_cmake_state "$ws")"
+  printf 'msg_package=%s\n' "$(fastlio2_msg_package "$ws")"
+}

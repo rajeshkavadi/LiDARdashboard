@@ -18,12 +18,14 @@
 #   scripts/start_live.sh --lidar-ip 10.77.77.193 --host-ip 10.77.77.5/24
 #   scripts/start_live.sh --iface enp0s31f6
 #   scripts/start_live.sh --no-net          # network already configured
+#   scripts/start_live.sh --nano            # Jetson Nano profile (eth0, 10.77.77.5)
 #
 # Environment:
+#   LIDAR_PROFILE        laptop|nano|auto     (platform default: auto)
 #   LIVOX_IP             LiDAR address             (default 10.77.77.193)
 #   LIVOX_HOST_IP        host address on that LAN  (default 10.77.77.5)
 #   LIVOX_HOST_CIDR      host address + prefix     (default $LIVOX_HOST_IP/24)
-#   LIVOX_IFACE          Ethernet interface        (auto-detected)
+#   LIVOX_IFACE          Ethernet interface        (profile, else auto-detected)
 #   LIVOX_WS_SETUP       livox_ros_driver2 setup.bash
 #   LIVOX_LAUNCH         launch file name          (livox_mid360s_live.launch)
 #   LIVOX_SETUP_NET      0 to skip IP/ping setup
@@ -44,21 +46,11 @@ source "$HERE/scripts/ros_py2_env.sh"
 ros_py2_sanitize
 
 ROS_SETUP="${ROS_SETUP:-/opt/ros/melodic/setup.bash}"
-LIVOX_IP="${LIVOX_IP:-10.77.77.193}"
-LIVOX_HOST_IP="${LIVOX_HOST_IP:-10.77.77.5}"
-LIVOX_HOST_CIDR="${LIVOX_HOST_CIDR:-${LIVOX_HOST_IP}/24}"
-LIVOX_IFACE="${LIVOX_IFACE:-}"
-LIVOX_LAUNCH="${LIVOX_LAUNCH:-livox_mid360s_live.launch}"
-LIVOX_CONFIG_TEMPLATE="${LIVOX_CONFIG_TEMPLATE:-$HERE/ros_pkg/lidar_web_bridge/config/livox_MID360s_live.json}"
-LIVOX_SETUP_NET="${LIVOX_SETUP_NET:-1}"
-LIVOX_START_DRIVER="${LIVOX_START_DRIVER:-1}"
-LIVOX_NM_UNMANAGE="${LIVOX_NM_UNMANAGE:-1}"
-LIVOX_READY_TIMEOUT="${LIVOX_READY_TIMEOUT:-25}"
-LIVOX_READY_CHECK="${LIVOX_READY_CHECK:-1}"
 DRY_RUN=0
+PROFILE_REQUESTED=""
 
 usage() {
-  sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' >&2
 }
 
 while [ $# -gt 0 ]; do
@@ -75,12 +67,39 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "start_live: $1 needs a value" >&2; exit 2; }
       LIVOX_IFACE="$2"; shift 2 ;;
     --iface=*) LIVOX_IFACE="${1#*=}"; shift ;;
+    --nano) PROFILE_REQUESTED="nano"; shift ;;
+    --laptop) PROFILE_REQUESTED="laptop"; shift ;;
+    --profile)
+      [ $# -ge 2 ] || { echo "start_live: --profile needs a name" >&2; exit 2; }
+      PROFILE_REQUESTED="$2"; shift 2 ;;
+    --profile=*) PROFILE_REQUESTED="${1#*=}"; shift ;;
     --no-net) LIVOX_SETUP_NET=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "start_live: unknown option: $1" >&2; usage; exit 2 ;;
   esac
 done
+
+# Machine profile: the Livox port and addresses for this machine.  Applied
+# after the command line so --iface/--lidar-ip/--host-ip always win, and before
+# the defaults below so the profile can supply them.
+# shellcheck source=scripts/machine_profile.sh
+source "$HERE/scripts/machine_profile.sh"
+if ! machine_profile_apply "$HERE" "$PROFILE_REQUESTED"; then
+  exit 2
+fi
+
+LIVOX_IP="${LIVOX_IP:-10.77.77.193}"
+LIVOX_HOST_IP="${LIVOX_HOST_IP:-10.77.77.5}"
+LIVOX_HOST_CIDR="${LIVOX_HOST_CIDR:-${LIVOX_HOST_IP}/24}"
+LIVOX_IFACE="${LIVOX_IFACE:-}"
+LIVOX_LAUNCH="${LIVOX_LAUNCH:-livox_mid360s_live.launch}"
+LIVOX_CONFIG_TEMPLATE="${LIVOX_CONFIG_TEMPLATE:-$HERE/ros_pkg/lidar_web_bridge/config/livox_MID360s_live.json}"
+LIVOX_SETUP_NET="${LIVOX_SETUP_NET:-1}"
+LIVOX_START_DRIVER="${LIVOX_START_DRIVER:-1}"
+LIVOX_NM_UNMANAGE="${LIVOX_NM_UNMANAGE:-1}"
+LIVOX_READY_TIMEOUT="${LIVOX_READY_TIMEOUT:-25}"
+LIVOX_READY_CHECK="${LIVOX_READY_CHECK:-1}"
 
 # --host-ip may be given without a prefix.
 case "$LIVOX_HOST_CIDR" in

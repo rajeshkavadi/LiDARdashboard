@@ -19,8 +19,19 @@
 #   scripts/start_all.sh --file /path/dir # ... and replay the clips in dir
 #   scripts/start_all.sh --file --follow  # ... and stream clips as they arrive
 #   scripts/start_all.sh --file           # ... from $LIDAR_BAG_DIR
+#   scripts/start_all.sh --nano           # Jetson Nano: ~/mx_ws, eth0, venv Python
 #   NO_TUNNEL=1 scripts/start_all.sh      # skip the Cloudflare tunnel
 #   NO_SLAM=1 / NO_DEM=1 / NO_BRIDGE=1 to leave a component out
+#
+# Backend: FAST-LIO2 is the default (SLAM_BACKEND=fastlio2).  The drift-prone
+# built-in ICP backend has to be requested explicitly and is refused in live
+# mode unless ALLOW_BUILTIN_LIVE=1.  There is no silent fallback.
+#
+# Machine profiles (scripts/profiles/*.env) hold the hardware-specific values.
+# --nano selects the Jetson profile; --laptop selects the laptop one; with
+# neither, the platform decides (aarch64 -> nano, x86_64 -> laptop) and the
+# choice is printed at startup.  An exported LIDAR_PROFILE overrides the
+# platform default.
 #
 # A bag is played once.  When it reaches the end, every component is stopped
 # and the script exits; Ctrl-C stops everything earlier.
@@ -94,7 +105,12 @@ usage() {
   echo "  --file --no-follow  always stitch, even if the folder is still growing" >&2
   echo "  --file              same, for the newest folder in ~/sensor_recording" >&2
   echo "  --file=<dir>        a dated folder or its lidar_data/ both work" >&2
+  echo "  --nano              Jetson Nano profile (~/mx_ws, eth0, ~/venvs/mx)" >&2
+  echo "  --laptop            laptop profile (default on x86_64)" >&2
+  echo "  --profile=<name>    any profile in scripts/profiles/<name>.env" >&2
   echo "  env: NO_TUNNEL=1 NO_DEM=1 NO_SLAM=1 NO_BRIDGE=1 BAG_LOOP=--loop" >&2
+  echo "       SLAM_BACKEND=fastlio2|builtin|external (default fastlio2)" >&2
+  echo "       LIDAR_PROFILE=laptop|nano|auto  ALLOW_BUILTIN_LIVE=1" >&2
   echo "       LIDAR_FOLLOW=1/0 LIDAR_FOLLOW_IDLE=30 LIDAR_FOLLOW_WINDOW=120" >&2
   echo "       LIVOX_IP=10.77.77.193 LIVOX_HOST_IP=10.77.77.5 LIVOX_IFACE=enp0s31f6" >&2
   echo "       LIVOX_NM_UNMANAGE=0 LIVOX_READY_TIMEOUT=25 LIVOX_READY_CHECK=0" >&2
@@ -119,10 +135,25 @@ BAG_PATH=""
 BAG_DIR=""
 DIR_REQUESTED=0
 FOLLOW_ARGS=()
+PROFILE_REQUESTED=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --live)
       LIVE=1
+      ;;
+    --nano)
+      PROFILE_REQUESTED="nano"
+      ;;
+    --laptop)
+      PROFILE_REQUESTED="laptop"
+      ;;
+    --profile)
+      [ $# -ge 2 ] || { echo "start_all: --profile needs a name" >&2; exit 2; }
+      PROFILE_REQUESTED="$2"
+      shift
+      ;;
+    --profile=*)
+      PROFILE_REQUESTED="${1#*=}"
       ;;
     --follow)
       FOLLOW_ARGS+=(--follow)
@@ -177,6 +208,48 @@ if [ "$LIVE" = "1" ] && [ "$PLAY_BAG" = "1" ]; then
   usage
   exit 2
 fi
+
+# Machine profile: hardware-specific values (FAST-LIO2 workspace, Livox port,
+# Python 3 interpreter) live in scripts/profiles/<name>.env, never in this
+# script.  The environment still wins, so `FASTLIO_WS=/other ./start_all.sh`
+# works as before.  LIDAR_PROFILE is exported so every child script resolves
+# the same profile.
+# shellcheck source=scripts/machine_profile.sh
+source "$HERE/scripts/machine_profile.sh"
+if ! machine_profile_apply "$HERE" "$PROFILE_REQUESTED"; then
+  exit 2
+fi
+
+# The default backend is FAST-LIO2 on both machines.  Resolve it here and
+# export it, so start_slam.sh is told explicitly instead of falling back to
+# whatever its own default happens to be.  An invalid value is left to
+# start_slam.sh, which reports it and exits.
+export SLAM_BACKEND="${SLAM_BACKEND:-fastlio2}"
+
+# Dashboard + DSM worker (Python 3).  The nano profile points this at
+# ~/venvs/mx/bin/python3, so the venv does not have to be activated.
+PY3="$(lidar_python3)" || exit 2
+export LIDAR_PYTHON3="$PY3"
+
+if [ "$LIVE" = "1" ] && [ "$SLAM_BACKEND" = "builtin" ] \
+   && [ "${ALLOW_BUILTIN_LIVE:-0}" != "1" ]; then
+  echo "start_all: refusing to start the built-in ICP backend in live mode." >&2
+  echo "start_all:   Live mapping needs FAST-LIO2.  Use SLAM_BACKEND=fastlio2" >&2
+  echo "start_all:   (the default), or ALLOW_BUILTIN_LIVE=1 for a diagnostic run." >&2
+  exit 3
+fi
+
+# Tell start_slam.sh which mode this is.  Live mode refuses the drift-prone ICP
+# backend, so the mode has to be explicit rather than inferred from "a driver
+# happens to be running".
+if [ "$LIVE" = "1" ]; then
+  export LIDAR_MODE="live"
+elif [ "$PLAY_BAG" = "1" ]; then
+  export LIDAR_MODE="replay"
+fi
+
+echo "[start_all] profile: $(machine_profile_summary)"
+echo "[start_all] backend: $SLAM_BACKEND"
 
 BAG_ARGS=()
 if [ "$DIR_REQUESTED" = 1 ]; then
@@ -267,7 +340,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "== backend =="
-python3 webapp/app.py "${WEB_ARGS[@]}" &
+"$LIDAR_PYTHON3" webapp/app.py "${WEB_ARGS[@]}" &
 PIDS+=("$!")
 
 WEB_URL="http://127.0.0.1:${LIDAR_WEB_PORT:-5000}"

@@ -412,6 +412,157 @@ def _ground_level(delta, height_min=0.2, height_max=3.0, bin_width=0.05):
     return float(np.median(local if local.size else window)), int(window.size)
 
 
+def fit_trajectory_plane(trajectory, min_poses=20, max_rms=0.25,
+                         allow_collinear=False):
+    """Least-squares reference plane ``z = a*x + b*y + c`` through the path.
+
+    The trajectory is the only independent vertical reference on this dataset
+    (there is no survey or GNSS), so a plane is fitted to the walked path
+    itself.  That is only defensible when the path really is close to planar:
+    a stair walk or a multi-floor recording is not.  ``max_rms`` (metres of
+    vertical scatter about the fit) is the gate.
+
+    Returns ``(plane, reason)``; ``plane`` is None when the fit is not usable.
+    """
+    if trajectory.shape[0] < min_poses:
+        return None, "too_few_poses (%d < %d)" % (trajectory.shape[0], min_poses)
+    xy = trajectory[:, :2]
+    z = trajectory[:, 2]
+    design = np.column_stack((xy[:, 0], xy[:, 1], np.ones_like(z)))
+    try:
+        coef, _residuals, rank, _sv = np.linalg.lstsq(design, z, rcond=None)
+    except np.linalg.LinAlgError:
+        return None, "plane fit failed (singular)"
+    if rank < 3 and not allow_collinear:
+        # A collinear path (walking one straight line) does not define a plane:
+        # rotation about that line is unconstrained, so the vertical reference
+        # away from the line is arbitrary.  Report it instead of extrapolating.
+        return None, ("plane fit failed (rank %d): the walked path does not "
+                      "span two horizontal directions, so a plane through it "
+                      "is not determined (allow_collinear=True accepts the "
+                      "minimum-norm fit for a straight walk)" % rank)
+    residual = z - design.dot(coef)
+    rms = float(np.sqrt(np.mean(residual ** 2)))
+    if rms > max_rms:
+        return None, ("trajectory is not planar: vertical RMS %.2f m > %.2f m "
+                      "about the least-squares plane" % (rms, max_rms))
+    # Slope magnitude -> tilt in degrees from horizontal.
+    slope = float(np.hypot(coef[0], coef[1]))
+    return {
+        "coefficients": [float(v) for v in coef],
+        "rms_m": rms,
+        "max_abs_residual_m": float(np.abs(residual).max()),
+        "slope": slope,
+        "tilt_deg": float(np.degrees(np.arctan(slope))),
+        "poses": int(trajectory.shape[0]),
+        "z_range_m": [float(z.min()), float(z.max())],
+    }, None
+
+
+def plane_elevation(plane, x, y):
+    a, b, c = plane["coefficients"]
+    return a * np.asarray(x, dtype=np.float64) + \
+        b * np.asarray(y, dtype=np.float64) + c
+
+
+def reference_plane_stats(x, y, z, trajectory, plane, distance=None,
+                          index=None, radius=1.0, band=0.3,
+                          nodata_within_radius=None):
+    """Non-circular near-path consistency metric against a reference plane.
+
+    Every valid DSM cell within ``radius`` of the walked path is used: nothing
+    is dropped by elevation, so the sample cannot be narrowed onto the answer
+    (the historical ``ground_like_p90`` selected cells within +/-0.5 m of the
+    ground level *before* measuring their spread, which is circular).
+
+    ``residual = DSM_elevation - reference_plane_elevation`` and the cells are
+    split into Below (< -band), Within (|residual| <= band) and Above
+    (> band).  Above is legitimate (vegetation, canopy, walls, vehicles) and is
+    reported, never counted as error.
+
+    There is no independent sensor-height calibration for this rig, so this is
+    **trajectory-relative surface consistency**, not absolute terrain accuracy,
+    and the returned dict says so.
+    """
+    if plane is None or x.size == 0 or trajectory.shape[0] == 0:
+        return None
+    if distance is None or index is None:
+        distance, index = nearest_trajectory_index(
+            trajectory[:, :2], np.column_stack((x, y)))
+    near = distance <= radius
+    if not near.any():
+        return None
+    residual = z[near] - plane_elevation(plane, x[near], y[near])
+    band = float(band)
+    below_mask = residual < -band
+    above_mask = residual > band
+    within_mask = ~(below_mask | above_mask)
+    within = residual[within_mask]
+    total = int(residual.size)
+
+    def pct(mask):
+        return 100.0 * float(mask.sum()) / total if total else None
+
+    if within.size:
+        median = float(np.median(within))
+        abs_dev = np.abs(within - median)
+        abs_dev_p90 = float(np.percentile(abs_dev, 90))
+        p1 = float(np.percentile(within, 1))
+        p99 = float(np.percentile(within, 99))
+    else:
+        median = abs_dev_p90 = p1 = p99 = None
+
+    below_pct = pct(below_mask)
+    excluded = {
+        "nodata_cells_within_radius": (int(nodata_within_radius)
+                                       if nodata_within_radius is not None
+                                       else None),
+        "reasons": {
+            "nodata_within_radius": ("grid cell inside the radius has no "
+                                     "published DSM value (no observation, "
+                                     "noise-filtered or unconfirmed)"),
+            "elevation_filter": "none - no cell is dropped by elevation",
+        },
+    }
+    return {
+        "reference": "trajectory_plane",
+        "claim": "trajectory-relative surface consistency",
+        "absolute_accuracy": False,
+        "absolute_accuracy_note": (
+            "no independent sensor-height calibration or survey reference "
+            "exists for this dataset, so this is consistency of the DSM with "
+            "a plane fitted to the walked path, not absolute terrain "
+            "accuracy"),
+        "plane": plane,
+        "radius_m": float(radius),
+        "band_m": band,
+        "sample_cells": total,
+        "excluded": excluded,
+        "below": {"threshold_m": -band, "cells": int(below_mask.sum()),
+                  "pct": below_pct},
+        "within": {"cells": int(within.size), "pct": pct(within_mask),
+                   "median_residual_m": median,
+                   "abs_dev_p90_m": abs_dev_p90,
+                   "p1_m": p1, "p99_m": p99,
+                   "p1_p99_spread_m": (None if p1 is None else p99 - p1)},
+        "above": {"threshold_m": band, "cells": int(above_mask.sum()),
+                  "pct": pct(above_mask)},
+        "targets": {
+            "below_pct_max": 1.0,
+            "within_abs_dev_p90_m_max": 0.15,
+            "below_pass": (None if below_pct is None else below_pct < 1.0),
+            "within_pass": (None if abs_dev_p90 is None
+                            else abs_dev_p90 <= 0.15),
+            "note": "engineering acceptance targets, not proof of absolute "
+                    "terrain accuracy; report only with a defensible "
+                    "reference plane and a sufficient sample count",
+        },
+        "note": ("Above is not an error: canopy, vegetation, walls and "
+                 "vehicles legitimately sit above the path plane.  Below "
+                 "is the potential missing/underestimated-surface signal."),
+    }
+
+
 def trajectory_stats(x, y, z, trajectory, radius=1.0, distance=None,
                      index=None, ground_band=0.5, ground_height=None):
     """DSM-minus-trajectory statistics for cells within ``radius`` of the path.
@@ -544,6 +695,30 @@ def evaluate(result, trajectory, args):
         x, y, z, trajectory, args.traj_radius, distance=distance, index=index,
         ground_band=float(getattr(args, "ground_band", 0.5)),
         ground_height=getattr(args, "ground_height", None))
+
+    # Reference-plane consistency: plane fitted to the walked path, every valid
+    # cell within the radius scored.  Nothing is filtered by elevation.
+    if trajectory.shape[0]:
+        plane, plane_reason = fit_trajectory_plane(
+            trajectory, max_rms=float(getattr(args, "plane_max_rms", 0.25)))
+    else:
+        plane, plane_reason = None, "no trajectory"
+    nodata_within = None
+    if plane is not None and trajectory.shape[0]:
+        _nix, _niy, nx, ny = cell_centres(~valid, result["origin"],
+                                          result["resolution"])
+        if nx.size:
+            ndistance, _ = nearest_trajectory_index(
+                trajectory[:, :2], np.column_stack((nx, ny)))
+            nodata_within = int((ndistance <= args.traj_radius).sum())
+    plane_stats = reference_plane_stats(
+        x, y, z, trajectory, plane, distance=distance, index=index,
+        radius=args.traj_radius,
+        band=float(getattr(args, "residual_band", 0.3)),
+        nodata_within_radius=nodata_within)
+    if plane_stats is None:
+        plane_stats = {"reference": "trajectory_plane", "available": False,
+                       "reason": plane_reason or "no near-path cells"}
     far_cells = int(far.sum())
     metrics = {
         "valid_cells": valid_count,
@@ -563,6 +738,9 @@ def evaluate(result, trajectory, args):
             "p99_offset_m": float(np.percentile(signed, 99)) if signed.size else None,
         },
         "trajectory": traj_stats,
+        # Primary 2026-12-10 review metric: non-circular near-path surface
+        # consistency against a plane fitted to the walked path.
+        "reference_plane": plane_stats,
         # Kept for historical comparison with the 2026-12-09 report.
         "ghost_cells_x_gt": {
             "x": args.ghost_x,
@@ -595,6 +773,13 @@ def evaluate(result, trajectory, args):
         },
         "primary": {
             "plane_below_1m_pct": plane_pct,
+            "reference_plane_below_pct": (
+                plane_stats.get("below", {}).get("pct")
+                if plane_stats.get("sample_cells") else None),
+            "reference_plane_within_abs_dev_p90_m": (
+                plane_stats.get("within", {}).get("abs_dev_p90_m")
+                if plane_stats.get("sample_cells") else None),
+            "reference_plane_sample_cells": plane_stats.get("sample_cells"),
             "trajectory_ground_like_median": (
                 traj_stats["ground_like_median"] if traj_stats else None),
             "trajectory_ground_like_p90": (
@@ -749,6 +934,14 @@ def main():
                         help="sensor height above ground in metres; skip the "
                              "data-driven estimate (default: estimate it)")
     parser.add_argument("--traj-radius", type=float, default=1.0)
+    parser.add_argument("--residual-band", type=float, default=0.3,
+                        help="reference-plane classification band: Below < "
+                             "-band, Within |residual| <= band, Above > band "
+                             "(default 0.3 m)")
+    parser.add_argument("--plane-max-rms", type=float, default=0.25,
+                        help="maximum vertical RMS about the fitted "
+                             "trajectory plane for that reference to be "
+                             "considered defensible (default 0.25 m)")
     parser.add_argument("--plane-normal", type=float, nargs=3,
                         default=list(DEFAULT_PLANE_NORMAL))
     parser.add_argument("--plane-point", type=float, nargs=3,

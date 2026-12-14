@@ -8,15 +8,19 @@ browser, loop closure off.
 
 ## 1. Summary
 
-| run | FAST-LIO2 binary | LiDAR queue / buffer | max `lag_s` | registered | wall | map covers bag | max RSS |
-| --- | --- | --- | ---: | ---: | ---: | --- | ---: |
-| A 08:40 | 11 Dec, upstream queues | 200000 / none | **239 s** | 4,863 (stopped at 739 s) | — | no | 897 MB |
-| B 09:16 | new queue params | **3 / none** | **293 s** | 5,460 (stopped at 852 s) | — | no | 1,013 MB |
-| C 09:36 | new queue params | **3 / 3** | **0.40 s** | 6,965 of 9,650 | 1,021 s | **yes** | 434 MB |
+| run | FAST-LIO2 binary | LiDAR queue / buffer | bag rate | max `lag_s` | registered | wall | map covers bag | max RSS |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: |
+| A 08:40 | 11 Dec, upstream queues | 200000 / none | 1.0 | **239 s** | 4,863 (stopped at 739 s) | — | no | 897 MB |
+| B 09:16 | new queue params | **3 / none** | 1.0 | **293 s** | 5,460 (stopped at 852 s) | — | no | 1,013 MB |
+| C 09:36 | new queue params | **3 / 3** | 1.0 | **0.40 s** | 6,965 of 9,650 | 1,021 s | **yes** | 434 MB |
+| D 10:17 | new queue params | **3 / 3** | **0.5** | **0.003 s** | **9,654 (every scan)** | 1,985 s | **yes** | 457 MB |
 
-Run C is the full run: the whole bag was mapped, the newest pose was never more
-than 0.4 s behind the sensor, and RAM use halved. It processed 72 % of the
-scans; the other 28 % were dropped on purpose (see §4).
+Run C is the full run at normal speed: the whole bag was mapped, the newest pose
+was never more than 0.4 s behind the sensor, and RAM use halved. It processed
+72 % of the scans; the other 28 % were dropped on purpose (see §4).
+
+Run D is the same test with the bag played at half speed (`rosbag play -r 0.5`,
+§10). It processed every scan and stayed current. It takes twice as long.
 
 ## 2. The main finding: the subscriber queue is not the backlog
 
@@ -170,3 +174,117 @@ Reproduce run C:
 cd ~/sayooj/LiDARdashboard
 LIDAR_QUEUE_SIZE=3 LIDAR_BUFFER_SIZE=3 bash tools/nano_bench_fullbag.sh
 ```
+
+## 10. Run D — same test with the bag played at half speed
+
+Added 2026-12-14 (§1, run D). The request was to repeat the run C test with
+`rosbag play -r 0.5` (half speed). The default is unchanged: `BAG_RATE` is not
+set for a normal run, so the bag still plays at its recorded 10 Hz. The rate was
+given on the command line for this run only, and no repo file was edited for it.
+
+Command (on the Nano, repo root):
+
+```bash
+BAG_RATE=0.5 LIDAR_QUEUE_SIZE=3 LIDAR_BUFFER_SIZE=3 MAX_WALL_S=3600 \
+  bash tools/nano_bench_fullbag.sh
+```
+
+The stack log confirms both settings:
+
+```
+play_bag: playback rate 0.5x (rosbag play -r)
+[slam] queues: lidar=3 imu=200000 lidar_buffer=3
+```
+
+Bench summary (`logs/run_20261214_101745/summary.txt`):
+
+```
+wall_time_s            1985
+delivered_scans        8950      <- counter reading is low, see below
+registered_scans       9654
+throughput_hz          4.863
+mean_scan_cost_ms      205.6
+max_lag_s              0.003
+max_fastlio_rss_mb     457
+min_available_ram_mb   1670
+max_swap_used_mb       510
+```
+
+Two numbers in that block must be read with care:
+
+- `delivered_scans 8950` and `backlog_scans -704` are a **counting fault**, not
+  missing scans. The benchmark reads the converter counter from `run.log`, and
+  this run's `run.log` had the converter lines split by carriage returns. The
+  converter's own log shows the true total: **9,650 frames** (last line
+  `[livox_pc2_to_custom] 9650 frames, 20064 points, 100.4 ms span`). The bag
+  holds 9,675 LiDAR messages, so 25 were lost at start-up and shut-down.
+- `mean_scan_cost_ms 205.6` is `wall / registered`. It includes about 50 s of
+  start-up and stop, and the input only arrived every 200 ms. It is an upper
+  bound, not the true cost.
+
+Measured details:
+
+- **No drops.** 0 lines of `dropping oldest scan`; 2 lines of upstream
+  `No point, skip this scan!`. So the 3-scan cap never had to act.
+- **Every scan registered.** `mat_pre.txt` has **9,654 rows** over bag time
+  **0.4 → 965.7 s**. Median step **0.100 s**, maximum 0.107 s, and **0 gaps
+  above 0.15 s** (run C had 2,697 such gaps). The estimator did not skip a
+  scan.
+- **Stays current.** `lag_s`: min −0.101, mean −0.038, median 0.000, **max
+  0.003 s**. It never came near the 1.0 s warning threshold. `pose_age_s`
+  0.127 s. Input rate was 5.0 Hz, registration rate 4.87 Hz mean over wall,
+  5.10 Hz median.
+- **Map**: 2,022,653 points, 145 tiles, 5,338 trajectory points,
+  `dropped_points: 0`. That is 13 % more points than run C (1,788,447) and
+  matches the extra 2,689 scans.
+- **DSM**: 15,321 cells, 445 batches, `error: null`, resolution 0.5 m.
+- **RAM**: peak FAST-LIO2 RSS 457 MB (run C 434 MB), lowest available RAM
+  1,670 MB, swap in use 510 MB.
+- **Live cloud**: 5.02 fps, 19,968 points per frame. This is the half-speed
+  input, not a slowdown of the dashboard.
+- **Time**: 1,985 s wall for a 967.5 s bag, i.e. about 2.05× the bag length.
+
+### Quality check from `mat_pre.txt` (runs C and D, same bag)
+
+| item | C (10 Hz, 72 % of scans) | D (0.5×, all scans) |
+| --- | ---: | ---: |
+| rows / bag span | 6,965 / 0.30–967.2 s | 9,654 / 0.4–965.7 s |
+| path sum | 192.6 m | 193.2 m |
+| end pose minus start pose | 0.11 m | 0.11 m |
+| height span (z) | 1.40 m | 1.45 m |
+| \|g\| start / end | 9.8090 / 9.8090 m/s² | 9.8090 / 9.8090 m/s² |
+| gravity drift (first to last) | 0.543° | 0.651° |
+| worst gravity deviation | 0.725° | 0.848° |
+| map points | 1,788,447 | 2,022,653 |
+
+The two runs agree on drift, final position and gravity. Run D is denser and
+slightly noisier in gravity, which is expected with more scans.
+
+### What run D proves
+
+- At 0.5× the Nano keeps up with no help from the drop cap: every scan
+  processed, map current, `lag_s` ≤ 0.003 s.
+- Two-times time buys the full map on this host. One bag takes about 33 minutes
+  instead of 17.
+
+### Not proved by run D
+
+- **How close 0.5× is to the limit.** The estimator cost was not measured
+  alone. Run C measured 146.6 ms per scan, and the input arrived every 200 ms
+  here, so there is roughly 53 ms of headroom per scan. This is an estimate from
+  two runs, not a measurement.
+- **Any rate between 0.5 and 1.0.** Only 1.0 (run C) and 0.5 (run D) were run.
+  `BAG_RATE=0.65` was not tested.
+- **Map accuracy on the ground.** No DSM evaluation (`tools/eval_dsm.py`)
+  against a reference map was done for run D.
+- Single run, single bag, one power mode (MAXN), `jetson_clocks` not applied.
+
+### Artefacts and machine state
+
+- Laptop: `nano_runs/run_20261214_101745/` (`samples.txt`, `env.txt`,
+  `summary.txt`, `status_last.json`, `mat_pre.txt`).
+- Nano: `~/sayooj/LiDARdashboard/logs/run_20261214_101745/` (`run.log` 18 MB,
+  `samples.txt`, `summary.txt`, `mat_pre.txt`).
+- All Nano processes stopped by the benchmark; ports 5000/8765/8766/11311 free.
+  `nvpmodel` still MAXN, `jetson_clocks` not applied. No repo file was changed by
+  this run.

@@ -3330,7 +3330,7 @@ Related hardening:
 
 ---
 
-# 2026-12-14 — Nano (Jetson) measured: FAST-LIO2 7.7–8.5 Hz, TOP-vs-FREE, record budget
+# 2026-12-14 — Nano (Jetson) measured: 5 W 7.7–8.5 Hz, MAXN 10.0 Hz, TOP-vs-FREE, record budget
 
 First **runtime** measurement on the Jetson Nano. Until today every Nano claim in
 this file was structural/estimated (`nano_deployment_report.md` says *"No parity
@@ -3338,15 +3338,30 @@ measurement of throughput, map or DSM on aarch64 ... nothing has been executed
 yet"*). These numbers are measured, on the Nano, on the same bag the laptop
 Gate A runs used.
 
+**The measurements were taken twice, in both power modes**, because the first
+pass turned out to be in **5 W** mode:
+
+| mode | `nproc` | `cpu online` | `/Odometry` | `/cloud_registered` | `mat_pre` |
+| --- | ---: | --- | ---: | ---: | ---: |
+| **5 W** | 2 | `0-1` | 7.743 Hz | 7.932 Hz | 8.51 Hz |
+| **MAXN** | 4 | `0-3` | **9.994 Hz** | **9.996 Hz** | **10.09 Hz** |
+
+`nvpmodel -q` reports `NV Power Mode: MAXN` (id 0). So **the earlier "2 of 4
+cores offline" was the 5 W power mode, not a kernel/`maxcpus` issue** — the 5 W
+entry powers `cpu2`/`cpu3` down; MAXN brings them back. In MAXN the Nano matches
+the laptop (9.999 Hz) and drops no scans. All 5 W sections below are kept as the
+measured low-power baseline; MAXN figures are added beside them.
+
 ## The machine (measured, `ssh nvidia@192.168.1.103`)
 
 | item | value |
 | --- | --- |
 | host | `tegra-ubuntu`, aarch64, Ubuntu 18.04.6, ROS Melodic |
-| CPU | `nproc == 2`, `/sys/devices/system/cpu/online == 0-1` — **cpu2/cpu3 are offline** even though the kernel cmdline has `maxcpus=4` |
+| power mode | **MAXN** (`nvpmodel -q` → `NV Power Mode: MAXN`, id 0). The first measurement pass was in **5 W** (`NV Power Mode` id 1) |
+| CPU | MAXN: `nproc == 4`, `online == 0-3`. 5 W: `nproc == 2`, `online == 0-1` — cpu2/cpu3 are **powered down by the 5 W nvpmodel entry**, not by `maxcpus`/kernel config |
 | RAM | 3,955 MB total, ~2,365 MB available, swap in use (`kswapd0` active during runs) |
 | disk | 59 GB total, 43 GB used, **13 GB free (77 %)** on the SD card |
-| governor / idle clock | `schedutil`, 921.6 MHz idle; `/usr/bin/jetson_clocks` exists (not used) |
+| governor / clock | `schedutil`; 5 W idles at 921.6 MHz, MAXN at 1224 MHz with `scaling_max_freq` 1479 MHz. `/usr/bin/jetson_clocks` exists, not used in either run |
 | thermals | 19–50 °C, no throttling seen |
 | repo | `~/sayooj/LiDARdashboard` @ `4b4df74` — **contains the 2026-12-10 Flask fixes** (`frame_hub.wait_for_frame` unconditional wait, `map_hub` bound `deque`) |
 | SLAM workspace | `~/mx_ws`, `livox_ros_driver2`; selected automatically, `LOOP_CLOSURE=off` |
@@ -3370,41 +3385,49 @@ these measurements (it never rebooted; uptime kept climbing).
   <bag>` exactly as a user runs it (Flask + live bridge + SLAM + DSM), sampling
   `/api/status` every 10 s for 90 s.
 
-## A. SLAM half — the estimator is the wall
+## A. SLAM half — 5 W is the wall, MAXN is not
 
-| signal | Nano | laptop (same bag) |
-| --- | ---: | ---: |
-| `/livox/lidar` (input) | **9.994 Hz** | 10.0 Hz |
-| `/livox/lidar_custom` (converter out) | **9.987 Hz** | 10.0 Hz |
-| `/Odometry` | **7.743 Hz** | 9.999 Hz |
-| `/cloud_registered` | **7.932 Hz** | ~10 Hz |
-| `mat_pre.txt` state rate (55 s window) | **8.51 Hz** | 9.999 Hz |
+| signal | Nano 5 W | Nano MAXN | laptop (same bag) |
+| --- | ---: | ---: | ---: |
+| `/livox/lidar` (input) | **9.994 Hz** | **9.999 Hz** | 10.0 Hz |
+| `/livox/lidar_custom` (converter out) | **9.987 Hz** | **10.003 Hz** | 10.0 Hz |
+| `/Odometry` | **7.743 Hz** | **9.994 Hz** | 9.999 Hz |
+| `/cloud_registered` | **7.932 Hz** | **9.996 Hz** | ~10 Hz |
+| `mat_pre.txt` state rate (55 s window) | **8.51 Hz** | **10.09 Hz** | 9.999 Hz |
+| per-scan cost | 129 ms | **~99 ms** | ~100 ms |
 
-So on the Nano FAST-LIO2 registers **7.7–8.5 scans/s of the 10 delivered**, i.e.
-**15–23 % of scans are skipped**, and the map/trajectory advance 8.5×/s at best
-instead of 10×/s. `/livox/lidar_custom` is at 9.99 Hz, so the converter is **not**
-the bottleneck on this bag; ROS's queue-2 subscriber drops what the mapper cannot
-take. The launch also logs `No point, skip this scan!`.
+In 5 W FAST-LIO2 registers **7.7–8.5 scans/s of the 10 delivered** (**15–23 %**
+skipped, launch logs `No point, skip this scan!`); in **MAXN it registers all
+10** and matches the laptop. `/livox/lidar_custom` is at 9.99–10.00 Hz in both,
+so the converter is **not** the bottleneck — in 5 W the loss was FAST-LIO2 /
+the queue-2 subscriber, caused by clock+core starvation.
 
 CPU during measurement (one core = 100 %; `top -b`):
 
-| process | % of one core |
-| --- | ---: |
-| `fastlio_mapping` | **84.2** |
-| `rostopic hz` (measurement overhead, not the pipeline) | 52.4 |
-| `python2` (converter) | 16.7 |
-| `python2` (exporter) | 9.6 |
-| `rosbag play` | 8.0 |
-| `kswapd0` (swap) | 3.2 |
-| `mmcqd/1` (SD I/O) | 1.6 |
+| process | 5 W % | MAXN % |
+| --- | ---: | ---: |
+| `fastlio_mapping` | **84.2** | **65.9** |
+| `rostopic hz` (measurement overhead, not the pipeline) | 52.4 | 50.8 |
+| `python2` (converter) | 16.7 | 10.5 |
+| `python2` (exporter) | 9.6 | 6.6 |
+| `rosbag play` | 8.0 | 5.9 |
+| `kswapd0` (swap) | 3.2 | — |
+| `mmcqd/1` (SD I/O) | 1.6 | — |
 
-**Caveat that travels with this table:** four `rostopic hz -w 200` runs added a
-full extra half-core of load to a 2-core box. The full-stack run below, which
-does not use `rostopic`, is the honest user number and it lands in the same band.
+The MAXN `fastlio_mapping` figure is *lower* even though it processes **more**
+frames per second (10 vs 7.7): the higher clock means less time per frame, and
+all four cores absorb the rest. In other words, in 5 W the estimator was
+wall-clock-starved, not algorithm-limited.
 
-## B. Full stack (the user path) — same conclusion, live view unaffected
+**Caveat that travels with this table:** the four `rostopic hz -w 200` runs add
+~50 % of a core of measurement overhead in both modes. The full-stack run below,
+which does not use `rostopic`, is the honest user number.
 
-90 s of the same bag, `/api/status` sampled every 10 s:
+## B. Full stack (the user path) — 5 W decimates, MAXN does not
+
+90 s of the same bag, `/api/status` sampled every 10 s.
+
+**5 W** (first pass):
 
 | t | live cloud | SLAM | map | DSM |
 | --- | --- | --- | --- | --- |
@@ -3414,56 +3437,69 @@ does not use `rostopic`, is the honest user number and it lands in the same band
 | +60 s | 10.09 fps / 19,968 pts | mapping, connected | 64,907 pts / 35 tiles | 1,383 cells / 13 batches |
 | +90 s | 9.93 fps / 19,968 pts | mapping, connected | **116,812 pts / 44 tiles** | **2,391 cells / 22 batches** |
 
-* live cloud stays **9.88–10.09 fps at ~20k points** — the live view is fed by
-  `ros_bridge` directly from `/livox/lidar`, so it does **not** depend on
-  FAST-LIO2. This is why the dashboard "looks live" while the map is slower.
+**MAXN** (same bag, same script):
+
+| t | live cloud | SLAM | map | DSM |
+| --- | --- | --- | --- | --- |
+| +10 s | 10.19 fps / 20,064 pts | offline (booting) | — | — |
+| +20 s | 9.93 fps / 20,064 pts | mapping, connected | 41,098 pts / 33 tiles | 1,343 cells / 2 batches |
+| +30 s | 9.94 fps / 19,968 pts | mapping, connected | 56,404 pts / 36 tiles | 1,556 cells / 7 batches |
+| +50 s | 9.94 fps / 20,064 pts | mapping, connected | 73,355 pts / 37 tiles | 1,661 cells / 13 batches |
+| +70 s | 9.93 fps / 19,968 pts | mapping, connected | 138,058 pts / 47 tiles | 3,216 cells / 20 batches |
+| +90 s | 9.94 fps / 19,968 pts | mapping, connected | **182,648 pts / 51 tiles** | **3,800 cells / 27 batches** |
+
+At the same +90 s the MAXN map is **182,648 vs 116,812 points (+56 %)** and the
+DSM **3,800 vs 2,391 cells (+59 %)** — the map now grows at the full 10 Hz.
+`slam.pose_age_s` is **0.09 s** in MAXN (≈0.13 s in 5 W).
+
+* live cloud stays **9.88–10.19 fps at ~20k points** in both modes — the live
+  view is fed by `ros_bridge` directly from `/livox/lidar`, so it does **not**
+  depend on FAST-LIO2. This is why the dashboard "looks live" even when the map
+  is decimated in 5 W.
 * `slam.status: mapping`, `connected: true` throughout; **`err: None`** for DSM,
-  `dropped=0`, exporter `queue` 0–17 (bounded, never full).
-* exporter stats line: `voxels=34,258 → 103,250`, `trajectory=6 → 110` over 70 s.
-* `/api/status` reports `map.trajectory_points` (not `map.trajectory`); the
-  `traj=0` column in the raw `full_result.txt` is a **bug in the bench script's
-  key name**, not a missing trajectory.
+  `dropped=0`, exporter `queue` never full.
+* 5 W exporter stats: `voxels=34,258 → 103,250`, `trajectory=6 → 110` over 70 s.
+* `/api/status` reports `map.trajectory_points` (not `map.trajectory`) and
+  `slam.pose_age_s` (not `pose_age`). Both were wrong in the first version of
+  the bench script and are fixed in `tools/nano_bench_full.sh`.
 
 CPU in the full stack (`top -b`, second sample):
 
-| process | % of one core |
-| --- | ---: |
-| `fastlio_mapping` | **76.5** |
-| `python2` converter | 13.6 |
-| `python2` `lidar_web_bridge` | 13.3 |
-| `python3` Flask | 12.4 |
-| `rosbag play` | 10.2 |
-| `python2` exporter | 8.7 |
-| `python3` `dem_service` | 5.6 |
-| `nxserver.bin` (NoMachine, unrelated) | 5.6 |
-| `kswapd0` | 2.5 |
-| `mmcqd/1` | 1.5 |
+| process | 5 W % | MAXN % |
+| --- | ---: | ---: |
+| `fastlio_mapping` | **76.5** | **89.5** |
+| `python2` converter | 13.6 | 15.5 |
+| `python2` `lidar_web_bridge` | 13.3 | 11.5 |
+| `python3` Flask | 12.4 | 7.9 |
+| `rosbag play` | 10.2 | 8.6 |
+| `python2` exporter | 8.7 | 7.2 |
+| `python3` `dem_service` | 5.6 | 6.2 |
+| `nxserver.bin` (NoMachine, unrelated) | 5.6 | — |
+| `kswapd0` | 2.5 | — |
+| `mmcqd/1` | 1.5 | 0.7 |
 
-`fastlio_mapping` alone is ~77–84 % of one of the two available cores; everything
-else fits in the remainder. The laptop runs the identical stack with
-`fastlio_mapping` at ~74–90 % of one core **of four**, i.e. the per-frame cost is
-similar and the Nano simply has half the cores (and two of them offline).
+### Why 5 W is slower, in order of measured size
 
-### Why the Nano is slower, in order of measured size
-
-1. **FAST-LIO2 per-frame cost** — ~129 ms/frame at 7.74 Hz vs the 100 ms budget.
-   The front end is compiled with `MP_EN` only on x86
-   (`slam_ws/src/FAST_LIO/CMakeLists.txt`), so preprocessing is single-threaded
-   on ARM.
-2. **Only 2 of 4 A57 cores are online** — halving the available parallelism is
-   the single largest machine-level cause; `cpu2`/`cpu3` are `online=0`.
-3. **Everything else shares those 2 cores**: converter 13.6 %, bridge 13.3 %,
-   Flask 12.4 %, exporter 8.7 %, DSM 5.6 %.
+1. **FAST-LIO2 per-frame cost** — ~129 ms/frame at 7.74 Hz vs a 100 ms budget.
+   In MAXN the same code does ~99 ms/frame at 10 Hz: the fix is clock + cores,
+   not code. `MP_EN` is still x86-only (`slam_ws/src/FAST_LIO/CMakeLists.txt`),
+   so ARM preprocessing remains single-threaded in both modes.
+2. **The 5 W nvpmodel entry powers `cpu2`/`cpu3` down** (`online=0`) and caps the
+   clock. This was the single largest machine-level cause and it is **not** a
+   kernel/`maxcpus` limitation — `nvpmodel -m 0` restores 4 cores and 10 Hz.
+3. **In 5 W everything else shares the 2 remaining cores**: converter 13.6 %,
+   bridge 13.3 %, Flask 12.4 %, exporter 8.7 %, DSM 5.6 %. In MAXN the same
+   processes total ~45 % of a core, spread over 3 free cores.
 4. **Swap / SD I/O** (`kswapd0` 2.5–3.2 %, `mmcqd/1` 1.5 %): 3.9 GB RAM is
    enough only because the map is bounded; the 4.8 GB bag is read from the SD
-   card at ~5.28 MB/s.
-5. **No thermal throttling** was observed.
-6. The converter is **not** a bottleneck here (9.987 Hz out, 13.6 % CPU) because
-   it uses the pre-serialized CustomMsg path.
+   card at ~5.28 MB/s. Neither appears in the MAXN top table.
+5. **No thermal throttling** was observed in either mode.
+6. The converter is **not** a bottleneck in either mode (9.99–10.00 Hz out)
+   because it uses the pre-serialized CustomMsg path.
 
-Latency, therefore: live cloud ≈ frame interval (~0.1 s) + one TCP hop; map pose
-≈ 1/7.7 s ≈ 0.13 s behind reality; DSM ≈ DSM flush (`DSM_FLUSH_S=2`) + publish,
-i.e. seconds. The map is decimated in *count*, not delayed by seconds.
+Latency: live cloud ≈ frame interval (~0.1 s) + one TCP hop; map pose ≈ 0.09 s
+(MAXN) / ≈ 0.13 s (5 W) behind reality; DSM ≈ flush (`DSM_FLUSH_S=2`) + publish,
+i.e. seconds. In 5 W the map was decimated in *count*; in MAXN it is not.
 
 ## C. TOP view vs FREE view density — root cause found in the code
 
@@ -3504,30 +3540,35 @@ Fix options, cheapest first (none implemented):
 
 Note that the map's density is separately bounded by `MAP_MAX_TILES = 1600` and
 the exporter's 4,000,000-voxel cap; on the Nano the map reached 116,812 points /
-44 tiles in 90 s, nowhere near either cap.
+44 tiles (5 W) and 182,648 points / 51 tiles (MAXN) in 90 s, nowhere near either
+cap.
 
 ## D. How long can a live recording run? (measured rates)
 
 From the real bag: 5,108,346,866 B / 967.5 s = **5.28 MB/s ≈ 19.0 GB/h**.
 With 13 GB free on the Nano's SD card that is **≈ 41 min** of bag before the card
 is full (stop by ~35 min to leave OS headroom; the recorder also writes a log,
-CSV and driver config). Other caps, from the measured map growth
-(116,812 points / ~90 s ≈ 1,300–1,460 voxels/s; laptop bag 2,022,203 / 967.5 s ≈
-2,090 voxels/s):
+CSV and driver config). The recording rate is a property of the driver, so it is
+the **same in both modes**; only the *map* growth rate changes.
 
-| limit | cap | time at Nano rate | time at laptop rate |
+Map growth measured: **5 W ≈ 1,300–1,460 voxels/s** (116,812 / 90 s), **MAXN
+≈ 2,030 voxels/s** (182,648 / 90 s — now ≈ the laptop's 2,090/s from
+2,022,203 / 967.5 s).
+
+| limit | cap | 5 W | MAXN |
 | --- | ---: | ---: | ---: |
-| SD card free space | 13 GB | **≈ 41 min** | — |
-| exporter `max_voxels` | 4,000,000 | ≈ 46 min | ≈ 32 min |
-| `map_hub` `max_points` | 6,000,000 | ≈ 68 min | ≈ 48 min |
+| SD card free space | 13 GB | **≈ 41 min** | **≈ 41 min** |
+| exporter `max_voxels` | 4,000,000 | ≈ 46 min | ≈ 33 min |
+| `map_hub` `max_points` | 6,000,000 | ≈ 68 min | ≈ 49 min |
 | browser `mapMaxPoints` | 1,000,000 | ≈ 11 min (then stride halves density) | ≈ 8 min |
-| `MAP_MAX_TILES` | 1,600 | ≈ 55 min | ≈ 2.9 h |
-| DSM grid | unbounded in RAM | RAM-bound | — |
+| `MAP_MAX_TILES` | 1,600 | ≈ 55 min | well over an hour |
+| DSM grid | unbounded in RAM | RAM-bound | RAM-bound |
 
-So the practical live-record budget on this Nano is **disk, not SLAM: ~35–40
-minutes per session**, and the *displayed* map starts thinning at ~10 minutes
-because of the browser-side 1 M budget. Raise the browser budget or accept the
-stride if longer sessions are wanted.
+So the practical live-record budget on this Nano is **~33–40 minutes per
+session**: in 5 W the SD card binds first (~41 min), in MAXN the exporter's
+4 M-voxel cap arrives slightly earlier (~33 min). Either way the *displayed* map
+starts thinning at ~8–10 minutes because of the browser-side 1 M budget. Raise
+the browser budget or accept the stride if longer sessions are wanted.
 
 ## E. Bugs/notes found while measuring (not fixed)
 
@@ -3542,21 +3583,29 @@ stride if longer sessions are wanted.
   exporter node is restarted. Cheap fix: guard with `if self.sock is not None`
   and catch `(socket.error, AttributeError)`.
 * `map.trajectory` does not exist in `/api/status`; the field is
-  `map.trajectory_points`. Benchmark scripts must use the latter.
+  `map.trajectory_points`. Likewise the pose age is `slam.pose_age_s`, not
+  `pose_age`. Both keys were wrong in the first bench script and are fixed in
+  `tools/nano_bench_full.sh`.
 * The Nano's network dropped twice under sustained benchmark load (no reboot).
   Benchmarks must run detached and write incrementally.
 
 ## Verification
 
 * `bash -n tools/nano_bench_slam.sh tools/nano_bench_full.sh` — clean.
-* Scripts copied to the Nano and run there; `/tmp/nano_bench/result.txt` and
-  `full_result.txt` hold the raw `top`/`rostopic`/status output.
+* Scripts copied to the Nano and run there, **twice** (5 W, then MAXN). Raw
+  output kept in `/tmp/nano_bench/5w/` (`result.txt`, `full_result.txt`, `top.txt`,
+  `status_*.json`) and `/tmp/nano_bench/maxn/` (`slam_result.txt`,
+  `full_result.txt`, `status_*.json`).
+* Power mode confirmed before the MAXN pass: `nvpmodel -q` →
+  `NV Power Mode: MAXN` (id 0), `nproc=4`, `online=0-3`, `scaling_max_freq`
+  1479 MHz — versus `nproc=2`, `online=0-1` in the 5 W pass.
 * `/tmp/nano_bench/full.log` inspected: `[start_all] backend: fastlio2`,
   `workspace: /home/nvidia/mx_ws (from FASTLIO_WS)`, `message package:
   livox_ros_driver2`, `loop closure: off`; no `ERROR`, no `Traceback` except the
   shutdown race in E.
-* All Nano processes stopped afterwards: no `fastlio_mapping`, `rosmaster`,
-  `rosbag`, `app.py` or `dem_service`; ports 5000/8765/8766/11311 free.
+* All Nano processes stopped afterwards (both passes): no `fastlio_mapping`,
+  `rosmaster`, `rosbag`, `app.py` or `dem_service`; ports 5000/8765/8766/11311
+  free; `nvpmodel` left in **MAXN**.
 * Not done here: a full 967 s Nano replay (only 120 s SLAM-half and 90 s
-  full-stack windows), drift/gravity numbers on the Nano, loop closure enabled,
-  `jetson_clocks`, or bringing `cpu2`/`cpu3` online.
+  full-stack windows per mode), drift/gravity numbers on the Nano, loop closure
+  enabled, or `jetson_clocks`.

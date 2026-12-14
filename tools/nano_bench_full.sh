@@ -63,8 +63,8 @@ c=d.get("cloud",{}); s=d.get("slam",{}); m=d.get("map",{}); dm=d.get("dem",{}) o
 print("t+%3ds cloud=%4.2f fps pts=%6d | slam=%s conn=%s pose_age=%s | map pts=%8d tiles=%5d traj=%5d dropped=%s | dsm cells=%6s batches=%4s err=%s" % (
   int(sys.argv[2])*10,
   c.get("fps",0) or 0, c.get("points",0) or 0,
-  s.get("status"), s.get("connected"), s.get("pose_age"),
-  m.get("points",0) or 0, m.get("tiles",0) or 0, m.get("trajectory",0) or 0, m.get("dropped"),
+  s.get("status"), s.get("connected"), s.get("pose_age_s"),
+  m.get("points",0) or 0, m.get("tiles",0) or 0, m.get("trajectory_points",0) or 0, m.get("dropped"),
   dm.get("dsm_cells"), dm.get("batches"), dm.get("error")))
 PY
 done

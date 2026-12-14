@@ -1,0 +1,170 @@
+3D Object Detection Evaluation — Summary
+Your model was evaluated on 1,894 validation frames, detecting cars using the KITTI-style evaluation metrics.
+Overall performance
+42.56
+3D mAP (R40)
+57.77
+BEV mAP (R40)
+92.22
+2D bbox AP (R40)
+Performance at strict IoU 0.70
+Average precision, R40, moderate difficulty. Higher is better.
+
+
+
+
+The model performs very well at detecting cars in 2D images, reasonably in bird's-eye view, but struggles with accurate 3D localization.
+2. Detailed metrics
+These are the moderate-difficulty AP_R40 results.
+
+
+Metric
+
+
+IoU 0.70
+
+
+IoU 0.50
+
+
+2D Bounding Box
+
+
+92.22%
+
+
+92.22%
+
+
+BEV
+
+
+51.49%
+
+
+64.05%
+
+
+3D Bounding Box
+
+
+26.72%
+
+
+58.40%
+What these metrics mean:
+2D bbox AP: How accurately the model identifies and localizes cars in the image.
+BEV AP: How accurately the model estimates vehicle positions and dimensions from a bird's-eye perspective.
+3D AP: How accurately the model predicts the complete 3D bounding boxes, including position, dimensions and orientation.
+The difference between 3D AP at IoU 0.5 and 0.7 is significant: 58.40% versus 26.72%.
+This suggests that the model can often identify approximately correct 3D locations, but struggles to produce sufficiently precise 3D bounding boxes.
+3. Recall analysis
+Recall tells us how many actual cars (ground-truth objects) the model successfully detects.
+Fraction of ground-truth cars matched by the RCNN stage at different IoU thresholds.
+
+
+
+
+
+
+IoU threshold
+
+
+Recall
+
+
+0.30
+
+
+78.29%
+
+
+0.50
+
+
+67.82%
+
+
+0.70
+
+
+36.64%
+Out of 16,892 ground-truth cars:
+11,456 were matched at IoU 0.50.
+6,190 were matched at IoU 0.70.
+5,436 were not matched at IoU 0.50.
+The model also generated 69,244 detections with a confidence score of at least 0.10.
+At IoU 0.50, only 16.5% of those detections were confirmed matches. This suggests substantial false-positive detections or duplicate predictions.
+Important: Recall and AP measure different things. Recall measures matched ground-truth objects, while AP also accounts for precision across confidence thresholds.
+4. What is good and what is bad?
+
+
+Area
+
+
+Assessment
+
+
+2D detection
+
+
+Excellent
+
+
+BEV localization
+
+
+Moderate
+
+
+3D localization
+
+
+Weak
+
+
+Detection recall at IoU 0.5
+
+
+Reasonable
+
+
+Detection recall at IoU 0.7
+
+
+Low
+
+
+False-positive control
+
+
+Needs improvement
+Biggest problem: 3D localization
+Your 2D AP is 92.22%, but your strict 3D AP is only 26.72%.
+That is a substantial gap.
+The model recognizes cars quite well, but its 3D bounding-box predictions are not accurate enough.
+Potential areas to investigate:
+Depth estimation: Are predicted distances accurate?
+Bounding-box dimensions: Are length, width and height predictions accurate?
+Localization: Are predicted X, Y and Z coordinates close to ground truth?
+Orientation: Is the predicted vehicle heading accurate?
+Point cloud quality: Is the LiDAR input sufficiently dense and correctly aligned?
+These are investigation areas, not confirmed causes.
+5. One issue you should investigate
+Your logs show:
+recall_roi_0.3: 0.000000
+recall_roi_0.5: 0.000000
+recall_roi_0.7: 0.000000
+But RCNN recall is nonzero.
+This suggests that your ROI-stage recall is either not being calculated correctly or the ROI stage is failing to generate usable proposals.
+Check this before drawing conclusions about the complete detection pipeline.
+Final verdict
+Your model has strong 2D detection performance but needs substantial improvement in 3D localization.
+For a development-stage 3D object detection project, this is a useful baseline. However, I would not call it a strong 3D detector yet.
+Your next priorities should be:
+Improve 3D AP at IoU 0.70.
+Investigate the large gap between 2D and 3D AP.
+Reduce false-positive detections.
+Investigate why ROI recall is zero.
+Visualize predictions against ground-truth 3D bounding boxes.
+My recommendation: Don't immediately start changing model architecture or training hyperparameters. First visualize 20–30 validation frames with predicted and ground-truth 3D boxes. Determine whether the primary failure is depth, dimensions, orientation, or localization. That will tell you what to fix rather than blindly tuning the model.

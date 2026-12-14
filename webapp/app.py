@@ -12,6 +12,7 @@ port.  ROS/SLAM/DEM services are independent processes and are never exposed.
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -29,6 +30,15 @@ from tunnel import CloudflareTunnel  # noqa: E402
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEM_DIR = os.environ.get("LIDAR_DEM_DIR", "/tmp/lidar_dem")
+
+# Estimator lag: how far the newest SLAM odometry stamp is behind the newest
+# LiDAR scan stamp, both taken from ROS header stamps (same time base).  Wall
+# clock arrival times are deliberately not used: the bag can be played at
+# 0.6x, so arrival times would report a fake lag.
+LAG_WARN_S = float(os.environ.get("LIDAR_LAG_WARN_S", "1.0"))
+# A difference larger than this is a timestamp reset (bag loop, ROS clock jump),
+# not a real lag.  Reporting it as lag would be a misleading warning.
+LAG_MAX_ABS_S = float(os.environ.get("LIDAR_LAG_MAX_ABS_S", "600.0"))
 
 app = Flask(__name__, template_folder=os.path.join(BASE_DIR, "templates"),
             static_folder=os.path.join(BASE_DIR, "static"))
@@ -49,6 +59,45 @@ def _local_request():
     return request.remote_addr in ("127.0.0.1", "::1", None)
 
 
+def compute_lag(lidar_stamp, odom_stamp, warn_s=LAG_WARN_S,
+                max_abs_s=LAG_MAX_ABS_S):
+    """Return the estimator lag from two ROS header stamps (seconds).
+
+    ``lag_s = lidar_header_stamp - odometry_header_stamp``: positive means the
+    estimator is still processing data older than the newest scan.  Both
+    stamps come from the same ROS time domain, so the difference is not
+    affected by bag playback speed.
+
+    Missing/zero/non-finite stamps, and differences larger than ``max_abs_s``
+    (a bag loop or a ROS clock reset), return ``state == "unknown"`` instead
+    of a number.  That keeps a timestamp reset from being reported as a
+    multi-minute warning.
+    """
+    result = {"lag_s": None, "state": "unknown", "warning": False,
+              "reason": None}
+    try:
+        lidar = float(lidar_stamp)
+        odom = float(odom_stamp)
+    except (TypeError, ValueError):
+        result["reason"] = "missing_timestamp"
+        return result
+    if (not math.isfinite(lidar) or not math.isfinite(odom)
+            or lidar <= 0.0 or odom <= 0.0):
+        result["reason"] = "missing_timestamp"
+        return result
+    lag = lidar - odom
+    if abs(lag) > max_abs_s:
+        result["reason"] = "timestamp_reset"
+        return result
+    result["lag_s"] = round(lag, 3)
+    if lag > warn_s:
+        result["state"] = "behind"
+        result["warning"] = True
+    else:
+        result["state"] = "ok"
+    return result
+
+
 @app.after_request
 def no_store_api(response):
     if request.path.startswith("/api/"):
@@ -66,11 +115,20 @@ def api_status():
     data = hub.snapshot()
     map_stats = map_hub.stats()
     data["map"] = map_stats
+    pose = map_stats["pose"] or {}
+    lag = compute_lag(data["cloud"].get("stamp"), pose.get("stamp"))
     data["slam"] = {
         "connected": map_stats["slam_connected"],
         "peer": map_stats["slam_peer"],
         "pose": map_stats["pose"],
         "pose_age_s": map_stats["pose_age_s"],
+        # lidar header stamp - odometry header stamp (ROS time).  pose_age_s
+        # above stays wall-clock age of the last pose and is not replaced.
+        "lag_s": lag["lag_s"],
+        "lag_state": lag["state"],          # ok | behind | unknown
+        "lag_warning": lag["warning"],
+        "lag_reason": lag["reason"],
+        "lag_warn_threshold_s": LAG_WARN_S,
         "status": ("mapping" if map_stats["pose_age_s"] is not None and
                    map_stats["pose_age_s"] < 2.5 else
                    ("connected" if map_stats["slam_connected"] else "offline")),

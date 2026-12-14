@@ -337,13 +337,52 @@ the whole map on every connect (**0.1 ms instead of 27 ms** for a 2 M-point
 map), and the GeoTIFF raster is copied under the grid lock but encoded and
 written outside it, so an export cannot stall the DSM worker.
 
+### 9.2 Estimator lag (`lag_s`) and input queues
+
+`/api/status` keeps `slam.pose_age_s` (wall-clock age of the last odometry
+message) and adds:
+
+* `slam.lag_s` = newest `/livox/lidar` header stamp − newest `/Odometry` header
+  stamp, both ROS time. Positive means the estimator is still processing data
+  older than the newest scan; **0.1 s is healthy**, **> 1 s raises
+  `lag_warning`**. It is not derived from arrival times, so a bag played at
+  0.6x is not reported as lagging.
+* `slam.lag_state` (`ok` | `behind` | `unknown`) and `lag_reason`
+  (`missing_timestamp` | `timestamp_reset`). A bag loop or ROS clock jump makes
+  the difference huge; that is reported as `unknown`, not as a warning.
+
+The SLAM card shows the value as **Estimator lag** and switches its badge to
+`LAGGING` past the threshold.
+
+FAST-LIO2's subscriber queues are now separate and configurable
+(`lidar_queue_size`, `imu_queue_size`, default 200000 each):
+
+* **live** (`start_all.sh --live`) passes a LiDAR queue of **3**. A full queue
+drops the *oldest* scans (ROS behaviour) instead of holding ~1.4 GB of stale
+`CustomMsg`; the estimator logs the shortfall.
+* **bag playback** keeps 200000 so every recorded scan can still be processed.
+  To give a slow host more time instead of dropping, slow the bag:
+  `BAG_RATE=0.6 ./scripts/start_all.sh --bag <bag>` (or `BAG_RATE=0.6` with
+  `play_bag.sh`). 0.6x is a starting point, not an optimum.
+* The **IMU** queue is deliberately not lowered: dropping IMU samples corrupts
+  the pre-integration interval. It is configurable but stays large.
+
+### 9.3 TOP view point size
+
+TOP uses an `OrthographicCamera`, and three.js r128 applies `sizeAttenuation`
+only for perspective cameras. With the world-size material (`0.075 m`, `0.11 m`)
+TOP therefore rendered `gl_PointSize = 0.075` *pixels*, clamped to the 1-pixel
+minimum, which made the same cloud look far sparser than in FREE view. TOP now
+uses a fixed unattenuated **2 px** size for both the live cloud and the global
+map; every perspective view keeps its original world-size, attenuated points.
+
 ---
 
 ## 10. Tests, benchmarks and DSM evaluation
 
 ```bash
 # DSM pipeline, exporter voxel index, evaluation metrics (Python 3)
-python3 -m unittest tests.test_dsm tests.test_slam_voxel tests.test_eval_dsm -v
+python3 -m unittest tests.test_dsm tests.test_slam_voxel tests.test_eval_dsm tests.test_status_lag -v
 python3 -m py_compile webapp/*.py tools/eval_dsm.py
 node --check webapp/static/js/app.js && node --check webapp/static/js/dem_view.js
 

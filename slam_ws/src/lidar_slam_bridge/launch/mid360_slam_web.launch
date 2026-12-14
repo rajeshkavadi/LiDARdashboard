@@ -17,6 +17,16 @@
   <arg name="input_topic" default="/livox/lidar" />
   <arg name="custom_topic" default="/livox/lidar_custom" />
   <arg name="custom_msg_pkg" default="livox_ros_driver" />
+  <!-- Input queue depth for FAST-LIO2's subscribers.  The LiDAR queue is the
+       live-mode memory bound: a full queue drops the OLDEST scans instead of
+       holding them (ROS behaviour), and FAST-LIO2 reports the shortfall as
+       skipped scans.  200000 is the upstream value and stays the default so
+       offline bag replay can still process every recorded scan; live mode
+       passes 3 from start_slam.sh.  The IMU queue is deliberately kept large:
+       dropping IMU samples distorts the pre-integration, so it is configurable
+       but not lowered by default. -->
+  <arg name="lidar_queue_size" default="200000" />
+  <arg name="imu_queue_size" default="200000" />
   <!-- Off by default: the pose-graph correction rebuilds the whole map and
        resets the DSM. Enable explicitly with loop_closure:=true. -->
   <arg name="loop_closure" default="false" />
@@ -35,6 +45,8 @@
   <!-- FAST-LIO2 (upstream hku-mars FAST_LIO package name: fast_lio). -->
   <rosparam command="load"
             file="$(find lidar_slam_bridge)/config/mid360_web.yaml" />
+  <param name="common/lid_queue_size" type="int" value="$(arg lidar_queue_size)" />
+  <param name="common/imu_queue_size" type="int" value="$(arg imu_queue_size)" />
   <param name="feature_extract_enable" type="bool" value="0" />
   <param name="point_filter_num" type="int" value="3" />
   <param name="max_iteration" type="int" value="3" />

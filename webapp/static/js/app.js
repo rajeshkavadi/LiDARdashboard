@@ -376,19 +376,34 @@
     // --- SLAM ---
     var slamLive = slam.status === 'mapping';
     var pose = slam.pose;
+    // lag_s = newest LiDAR header stamp - newest odometry header stamp.  It is
+    // independent of pose_age_s (wall-clock age of the last pose).
+    var lagBehind = slam.lag_warning === true;
     setPill($('pill-slam'), slamLive || slam.connected,
       slam.connected && !slamLive);
-    setBadge($('badge-slam'), slamLive ? 'MAPPING' :
-      (slam.connected ? 'CONNECTED' : 'OFFLINE'), slamLive ? 'ok' :
-      (slam.connected ? 'warn' : 'bad'));
-    setMetric($('metric-slam'), slamLive ? 'Odometry live' :
-      (slam.connected ? 'Connected' : 'Offline'), slamLive ? 'ok' :
-      (slam.connected ? 'warn' : 'bad'));
+    setBadge($('badge-slam'), lagBehind ? 'LAGGING' :
+      (slamLive ? 'MAPPING' : (slam.connected ? 'CONNECTED' : 'OFFLINE')),
+      lagBehind ? 'warn' : (slamLive ? 'ok' :
+      (slam.connected ? 'warn' : 'bad')));
+    setMetric($('metric-slam'), lagBehind ? 'Falling behind' :
+      (slamLive ? 'Odometry live' :
+      (slam.connected ? 'Connected' : 'Offline')), lagBehind ? 'warn' :
+      (slamLive ? 'ok' : (slam.connected ? 'warn' : 'bad')));
     $('kv-slam-status').textContent = slam.status || '—';
     $('kv-slam-pose').textContent = pose ?
       pose.x.toFixed(2) + ' / ' + pose.y.toFixed(2) + ' / ' + pose.z.toFixed(2) + ' m' : '—';
     $('kv-slam-traj').textContent = (map.trajectory_length_m || 0).toFixed(1) + ' m';
     $('kv-slam-age').textContent = fmtAge(slam.pose_age_s);
+    var lagText = '—';
+    if (slam.lag_state === 'ok' || slam.lag_state === 'behind') {
+      lagText = (slam.lag_s >= 0 ? '+' : '') + slam.lag_s.toFixed(2) + ' s · ' +
+        (slam.lag_state === 'behind' ? 'behind' : 'ok');
+    } else if (slam.lag_reason) {
+      lagText = '— ' + slam.lag_reason.replace(/_/g, ' ');
+    }
+    $('kv-slam-lag').textContent = lagText;
+    $('kv-slam-lag').className = slam.lag_state === 'behind' ? 'warn' :
+      (slam.lag_state === 'ok' ? 'ok' : '');
 
     var slamDot = $('view-slam-dot');
     if (slamDot) {

@@ -31,6 +31,16 @@
   var ZOOM_MAX = 8;
   var MAP_MAX_TILES = 1600;
   var TRAJ_CAPACITY = 200000;
+  // Point sizes: world-size (metres, attenuated) in every perspective view.
+  // The TOP view uses an OrthographicCamera, where three.js r128 skips the
+  // attenuation branch entirely, so the material size is interpreted as
+  // PIXELS and 0.075/0.11 becomes the 1-pixel clamp -- which is why TOP looked
+  // sparse.  TOP therefore uses a fixed, unattenuated pixel size instead; the
+  // perspective views keep their original world-size points.
+  var LIVE_POINT_SIZE = 0.075;
+  var MAP_POINT_SIZE = 0.11;
+  var TOP_LIVE_POINT_SIZE = 2.0;   // device pixels
+  var TOP_MAP_POINT_SIZE = 2.0;    // device pixels
 
   var COLOR_STOPS = [
     [0.00, 0.15, 0.29, 0.86],
@@ -251,7 +261,7 @@
     geometry.setDrawRange(0, 0);
 
     var material = new THREE.PointsMaterial({
-      size: 0.075,
+      size: LIVE_POINT_SIZE,
       sizeAttenuation: true,
       vertexColors: true,
       transparent: false,
@@ -272,7 +282,7 @@
     this.scene.add(this.mapGroup);
 
     this.mapMaterial = new THREE.PointsMaterial({
-      size: 0.11,
+      size: MAP_POINT_SIZE,
       sizeAttenuation: true,
       vertexColors: true,
       transparent: false,
@@ -392,10 +402,25 @@
     this.setView(this.mode);
   };
 
+  // TOP is orthographic: three.js does not attenuate gl_PointSize there, so
+  // the world-size material would render 1-pixel points.  Switch both point
+  // materials to a fixed pixel size while TOP is active and restore the
+  // original world-size/attenuation for every perspective view.
+  PointCloudViewer.prototype._applyPointSizeForView = function () {
+    var top = this.mode === 'top';
+    this.points.material.size = top ? TOP_LIVE_POINT_SIZE : LIVE_POINT_SIZE;
+    this.points.material.sizeAttenuation = !top;
+    this.points.material.needsUpdate = true;
+    this.mapMaterial.size = top ? TOP_MAP_POINT_SIZE : MAP_POINT_SIZE;
+    this.mapMaterial.sizeAttenuation = !top;
+    this.mapMaterial.needsUpdate = true;
+  };
+
   PointCloudViewer.prototype.setView = function (mode) {
     this.mode = mode;
     this.ranges.visible = this.mode === 'top' && this.displayMode === 'live';
     this.camera.up.set(0, 0, 1);
+    this._applyPointSizeForView();
     this._setZoom(1);
 
     if (mode === 'top') {

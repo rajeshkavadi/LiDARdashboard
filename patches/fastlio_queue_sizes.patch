@@ -1,0 +1,39 @@
+diff --git a/src/laserMapping.cpp b/src/laserMapping.cpp
+index fc41408..6ffdf23 100644
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -789,6 +789,18 @@ int main(int argc, char** argv)
+     nh.param<bool>("mapping/extrinsic_est_en", extrinsic_est_en, true);
+     nh.param<bool>("pcd_save/pcd_save_en", pcd_save_en, false);
+     nh.param<int>("pcd_save/interval", pcd_save_interval, -1);
++    // Subscriber queue depths are separate for LiDAR and IMU.  Upstream used
++    // 200000 for both, which hides a slow estimator behind a growing backlog
++    // (on a 4 GB host ~1.4 GB of stale CustomMsg).  Live mode passes a small
++    // LiDAR queue: ROS then drops the oldest scans and the skip is logged.
++    // The IMU queue stays large because dropping IMU samples would corrupt
++    // the pre-integration interval, not just lose a scan.
++    int lid_queue_size = 200000;
++    int imu_queue_size = 200000;
++    nh.param<int>("common/lid_queue_size", lid_queue_size, 200000);
++    nh.param<int>("common/imu_queue_size", imu_queue_size, 200000);
++    if (lid_queue_size < 1) lid_queue_size = 1;
++    if (imu_queue_size < 1) imu_queue_size = 1;
+     nh.param<vector<double>>("mapping/extrinsic_T", extrinT, vector<double>());
+     nh.param<vector<double>>("mapping/extrinsic_R", extrinR, vector<double>());
+ 
+@@ -842,10 +854,12 @@ int main(int argc, char** argv)
+         cout << "~~~~"<<ROOT_DIR<<" doesn't exist" << endl;
+ 
+     /*** ROS subscribe initialization ***/
++    cout << "queue sizes: lidar=" << lid_queue_size
++         << " imu=" << imu_queue_size << endl;
+     ros::Subscriber sub_pcl = p_pre->lidar_type == AVIA ? \
+-        nh.subscribe(lid_topic, 200000, livox_pcl_cbk) : \
+-        nh.subscribe(lid_topic, 200000, standard_pcl_cbk);
+-    ros::Subscriber sub_imu = nh.subscribe(imu_topic, 200000, imu_cbk);
++        nh.subscribe(lid_topic, lid_queue_size, livox_pcl_cbk) : \
++        nh.subscribe(lid_topic, lid_queue_size, standard_pcl_cbk);
++    ros::Subscriber sub_imu = nh.subscribe(imu_topic, imu_queue_size, imu_cbk);
+     ros::Publisher pubLaserCloudFull = nh.advertise<sensor_msgs::PointCloud2>
+             ("/cloud_registered", 100000);
+     ros::Publisher pubLaserCloudFull_body = nh.advertise<sensor_msgs::PointCloud2>

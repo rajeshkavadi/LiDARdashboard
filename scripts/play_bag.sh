@@ -36,6 +36,7 @@ usage() {
   echo "  --folder <dir> stitch every .bag in <dir> into one run and play it" >&2
   echo "  --follow       play clips as they arrive instead of stitching (growing folder)" >&2
   echo "  env: BAG_LOOP=--loop (repeat), BAG_TOPICS=\"/a /b\" (topic override)" >&2
+  echo "       BAG_RATE=0.6 (rosbag play -r; slower playback for a slow host)" >&2
   echo "       LIDAR_FOLLOW=1/0, LIDAR_FOLLOW_IDLE=30 (s without a new clip -> stop)" >&2
   echo "       BAG_STITCH=0 (play the clips one by one instead of stitching)" >&2
   echo "       LIDAR_STITCH_GAP=0.02 (seam length in seconds), LIDAR_STITCH_CACHE=DIR" >&2
@@ -261,6 +262,9 @@ elif [ "$CONTINUOUS" = 1 ]; then
   fi
 else
   echo "play_bag: ${BAGS[0]}"
+  if [ -n "${BAG_RATE:-}" ]; then
+    echo "play_bag: playback rate ${BAG_RATE}x (rosbag play -r)"
+  fi
   if [ -n "$LOOP" ]; then
     echo "play_bag: looping ($LOOP); Ctrl+C to stop"
   else
@@ -288,8 +292,14 @@ trap 'kill_child' EXIT
 # skipped so the rest of the run still happens.
 PLAYED=0
 play_one() {
-  local bag="$1" rc=0 loop="$LOOP"
+  local bag="$1" rc=0 loop="$LOOP" rate=""
   PLAYED=$((PLAYED + 1))
+  # Optional playback speed: `rosbag play -r 0.6` gives a host that cannot
+  # process 10 scans/s 1.67x more wall time per scan without changing the
+  # recording.  BAG_RATE=0.6 is a starting point, not an optimum.
+  if [ -n "${BAG_RATE:-}" ]; then
+    rate="-r $BAG_RATE"
+  fi
   # A follow run always moves forward: looping a single clip would never end.
   if [ "$FOLLOW" = 1 ]; then
     loop=""
@@ -301,10 +311,10 @@ play_one() {
   if [ -n "${TOPICS// /}" ]; then
     echo "play_bag: topics ($SOURCE): $TOPICS"
     # shellcheck disable=SC2086
-    rosbag play $loop "$bag" --topics $TOPICS "${POS[@]}" &
+    rosbag play $loop $rate "$bag" --topics $TOPICS "${POS[@]}" &
   else
     echo "play_bag: no PointCloud2/Imu topics detected; playing the whole bag"
-    rosbag play $loop "$bag" "${POS[@]}" &
+    rosbag play $loop $rate "$bag" "${POS[@]}" &
   fi
   CHILD=$!
   wait "$CHILD" || rc=$?

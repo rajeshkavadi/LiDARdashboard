@@ -51,6 +51,36 @@ strings slam_ws/devel/lib/fast_lio/fastlio_mapping | grep -c "assert"   # low/0
 # and the build log lines contain: -O3 -DNDEBUG ... not -g
 ```
 
+## `fastlio_queue_sizes.patch`
+
+**What it changes.** Replaces the two hardcoded `200000` ROS subscriber queue
+depths in `src/laserMapping.cpp` with two parameters,
+`common/lid_queue_size` and `common/imu_queue_size` (both default 200000, i.e.
+upstream behaviour unless a launch file overrides them). `start_slam.sh` adds:
+
+* live mode -> `lidar_queue_size=3` (bounded RAM; ROS drops the *oldest* scans
+  when the estimator falls behind, and the shortfall becomes visible);
+* bag playback -> 200000 (every recorded scan can still be processed).
+
+The IMU queue is separate and stays large; dropping IMU samples would corrupt
+the pre-integration interval, not just lose a scan.
+
+**Source revision it applies to.** hku-mars/FAST_LIO `7cc4175`, file
+`src/laserMapping.cpp` blob `fc41408`. It touches only the parameter block and
+the `nh.subscribe(...)` lines, so it applies on top of the Nano's
+`livox_ros_driver2` namespace patch.
+
+**Apply:**
+
+```bash
+cd slam_ws/src/FAST_LIO
+git apply ../../../patches/fastlio_queue_sizes.patch   # or patch -p1 < ...
+```
+
+Then rebuild the node (Release) exactly as above. The launch file
+`slam_ws/src/lidar_slam_bridge/launch/mid360_slam_web.launch` must also carry
+the `lidar_queue_size` / `imu_queue_size` arguments (it does in this repo).
+
 For a workspace outside this repository:
 
 ```bash

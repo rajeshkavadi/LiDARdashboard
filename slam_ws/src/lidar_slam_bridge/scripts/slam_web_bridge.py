@@ -113,6 +113,13 @@ class SlamWebBridge(object):
             "~max_voxels", slam_voxel.DEFAULT_MAX_VOXELS))
         self.max_tiles = int(rospy.get_param("~max_tiles", 20000))
         self.min_step = float(rospy.get_param("~trajectory_min_step", 0.01))
+        # A dead/blocked backend must not stall the ROS callbacks: bound each
+        # send at the socket level (SO_SNDTIMEO) instead of settimeout(), which
+        # would also apply to the reader's blocking recv().  One socket lock
+        # makes the sender the only writer and keeps the reader from clearing
+        # the handle in the middle of a sendall().
+        self.send_timeout_s = float(rospy.get_param("~send_timeout_s", 5.0))
+        self.sock_lock = threading.Lock()
 
         # Optional loop-closure / pose-graph back end (see loop_closure.py).
         # FAST-LIO2 itself is untouched; this only corrects the exported map.
@@ -224,18 +231,47 @@ class SlamWebBridge(object):
         payload = json.dumps(hello).encode("utf-8")
         return (HELLO_MAGIC + struct.pack("<I", len(payload)) + payload)
 
+    def _set_send_timeout(self, sock):
+        """Apply a send-only timeout so a wedged peer cannot block forever."""
+        if self.send_timeout_s <= 0:
+            return
+        seconds = int(self.send_timeout_s)
+        micros = int((self.send_timeout_s - seconds) * 1e6)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO,
+                            struct.pack("ll", seconds, micros))
+        except (socket.error, OSError, struct.error, AttributeError):
+            # Not fatal: the connection simply keeps the OS default timeout.
+            pass
+
+    def _drop_socket(self, sock, reason):
+        """Close ``sock`` and forget it if it is still the active connection."""
+        with self.sock_lock:
+            if self.sock is sock:
+                self.sock = None
+        try:
+            sock.close()
+        except (socket.error, OSError, AttributeError):
+            pass
+        if reason:
+            rospy.logwarn("[slam_web_bridge] %s" % reason)
+
     def _sender_loop(self):
         while not self.stop.is_set() and not rospy.is_shutdown():
-            if self.sock is None:
+            with self.sock_lock:
+                current = self.sock
+            if current is None:
                 try:
                     sock = socket.create_connection(
                         (self.server_host, self.server_port), timeout=5.0)
                     sock.settimeout(None)
+                    self._set_send_timeout(sock)
                     # The backend clears its map for a new session, so the
                     # exporter must forget what it already sent and replay.
                     self._reset()
                     sock.sendall(self._hello_bytes())
-                    self.sock = sock
+                    with self.sock_lock:
+                        self.sock = sock
                     log_info("connected to web map ingest")
                     reader = threading.Thread(
                         target=self._reader_loop, args=(sock,),
@@ -252,15 +288,32 @@ class SlamWebBridge(object):
                 message = self.queue.get(timeout=0.5)
             except Queue.Empty:
                 continue
-            try:
-                self.sock.sendall(message)
-            except socket.error as exc:
-                rospy.logwarn("[slam_web_bridge] send failed (%s)" % exc)
+            # Hold the lock across sendall(): the reader thread may otherwise
+            # clear self.sock between a check and the send, which produced
+            # `AttributeError: 'NoneType' object has no attribute 'sendall'`
+            # and killed this thread permanently.  The local reference below
+            # also keeps the socket alive even if the reader detaches it.
+            with self.sock_lock:
+                sock = self.sock
+                if sock is None:
+                    # Connection was dropped while the message was queued.  The
+                    # reconnect path resets and replays the map, so this tile
+                    # is not lost from the rebuilt map.
+                    continue
                 try:
-                    self.sock.close()
-                except socket.error:
+                    sock.sendall(message)
+                except (socket.error, OSError) as exc:
+                    self.sock = None
+                    failed = True
+                    error = exc
+                else:
+                    failed = False
+            if failed:
+                try:
+                    sock.close()
+                except (socket.error, OSError):
                     pass
-                self.sock = None
+                rospy.logwarn("[slam_web_bridge] send failed (%s)" % error)
 
     def _reader_loop(self, sock):
         """Receive RESET from the backend (the only inbound command)."""
@@ -278,8 +331,9 @@ class SlamWebBridge(object):
         except (socket.error, OSError):
             pass
         finally:
-            if self.sock is sock:
-                self.sock = None
+            # EOF/error from the backend: forget and close this connection so
+            # the sender reconnects (which also resets and replays the map).
+            self._drop_socket(sock, None)
 
     @staticmethod
     def _recv_exact(sock, size):

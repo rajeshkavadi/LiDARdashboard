@@ -37,6 +37,11 @@
 #   DESKEW         0 to disable per-point motion compensation (default 1)
 #   LOOP_CLOSURE   1 to add the pose-graph loop-closure back end (default 0)
 #   SLAM_VERIFY    0 to skip the post-launch runtime check (default 1)
+#   LIDAR_QUEUE_SIZE  FAST-LIO2 LiDAR subscriber queue.  Default 3 in live
+#                  mode (bounded memory; oldest scans drop and are logged) and
+#                  200000 for bag playback (process every recorded scan).
+#   IMU_QUEUE_SIZE  FAST-LIO2 IMU subscriber queue (default 200000).  Keep it
+#                  large: dropping IMU samples corrupts pre-integration.
 #
 # Machine-specific settings (workspace path, sensor IPs, Python 3) come from a
 # profile in scripts/profiles/ (--nano, --laptop, --profile=<name>) and can be
@@ -139,6 +144,15 @@ MAP_PORT="${LIDAR_MAP_PORT:-8766}"
 DESKEW="${DESKEW:-1}"
 LOOP_CLOSURE="${LOOP_CLOSURE:-0}"
 SLAM_VERIFY="${SLAM_VERIFY:-1}"
+# Live: a small queue bounds RAM and makes a slow estimator visible as dropped
+# scans.  Bag: keep the upstream depth so every recorded scan can be processed
+# (use `rosbag play -r 0.6` to give a slow host more time instead).
+if [ "$MODE" = "live" ]; then
+  LIDAR_QUEUE_SIZE="${LIDAR_QUEUE_SIZE:-3}"
+else
+  LIDAR_QUEUE_SIZE="${LIDAR_QUEUE_SIZE:-200000}"
+fi
+IMU_QUEUE_SIZE="${IMU_QUEUE_SIZE:-200000}"
 
 if ! command -v rosrun >/dev/null 2>&1; then
   echo "start_slam: ROS (rosrun) not found; source /opt/ros/melodic/setup.bash" >&2
@@ -349,6 +363,7 @@ if [ "$BACKEND" = "fastlio2" ]; then
   echo "[slam] message package: $FASTLIO_MSG_PKG"
   echo "[slam] launch: lidar_slam_bridge mid360_slam_web.launch (converter + laserMapping + exporter)"
   echo "[slam] mode: $MODE; loop closure: $([ "$LOOP_CLOSURE" = "1" ] && echo on || echo off)"
+  echo "[slam] queues: lidar=$LIDAR_QUEUE_SIZE imu=$IMU_QUEUE_SIZE"
   echo "[slam] config: $(lidar_env_summary)"
 
   if [ "$CHECK_ONLY" = 1 ]; then
@@ -366,6 +381,8 @@ if [ "$BACKEND" = "fastlio2" ]; then
   FASTLIO_ARGS=("map_port:=$MAP_PORT"
                 "backend_name:=${SLAM_NAME:-$BACKEND}"
                 "custom_msg_pkg:=$FASTLIO_MSG_PKG"
+                "lidar_queue_size:=$LIDAR_QUEUE_SIZE"
+                "imu_queue_size:=$IMU_QUEUE_SIZE"
                 "loop_closure:=$([ "$LOOP_CLOSURE" = "1" ] && echo true || echo false)")
   if [ -n "${LIDAR_TOPIC:-}" ]; then
     FASTLIO_ARGS+=("input_topic:=$LIDAR_TOPIC")

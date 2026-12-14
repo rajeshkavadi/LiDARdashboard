@@ -27,6 +27,14 @@ Written 2026-12-13 from this checkout (`AGENTS.md`, `nano_deployment_report.md`,
 > and matches the laptop's 9.999 Hz. The live cloud stays at 10 fps in both.
 > The "2 cores offline" was the 5 W power mode, not a hardware limit.
 > Where §1.4/§2.5/§5/§6 say "unmeasured / expected", read §8's measured value.
+>
+> **Also measured 2026-12-14 — §9.** A real **full-bag** Nano run (967.5 s,
+> full stack) registered only **5,874 of 9,600 delivered scans = 6.15 Hz,
+> 163 ms/scan**, i.e. it fell **~6 minutes behind** the bag and never mapped the
+> last 39 %. The frames were **not** skipped: they sat in FAST-LIO2's unbounded
+> 200,000-message queue (~1.38 GB). The dashboard reported `dropped=0`,
+> `queue=0` throughout — this shortfall is invisible from `/api/status` and is
+> only visible in `mat_pre.txt`.
 
 ---
 
@@ -651,3 +659,189 @@ budget.
 * MAXN is a high-power mode: expect more heat and shorter battery life. Nothing
   about the application changes between modes — only `nvpmodel`. Worth knowing
   that the framing "the Nano is too slow" only holds if it is left in 5 W.
+
+---
+
+## 9. Your own full-bag Nano run (2026-12-14): 6.1 Hz, a six-minute backlog — not dropped frames
+
+§8 measured 90–120 s windows under a controlled bench. This section is the
+**whole 967.5 s bag** (`recording_204159`, the same bag the laptop Gate A runs
+used) played on the Nano the way a user does it:
+`SLAM_BACKEND=fastlio2 ./scripts/start_all.sh <bag>` in `~/sayooj/LiDARdashboard`,
+FAST-LIO2 from `~/mx_ws` (`livox_ros_driver2`), loop closure off, Flask + DSM +
+bridge all running.
+
+### 9.1 Where the numbers come from
+
+| source | what it gives |
+| --- | --- |
+| `~/mx_ws/src/FAST_LIO/Log/mat_pre.txt` | one row per **registered** scan: bag time, Euler, position, velocity, biases, gravity (`laserMapping.cpp:939`). Truncated per run, so it is exactly this run. |
+| `/api/status` sampled every 10 s (96 samples, 955 s) | `map.points`, `map.tiles`, `map.trajectory_points`, exporter `dropped`, `queue`, DSM counters |
+| converter frame counter, sampled every 5 s (192 samples) | how many CustomMsg frames actually reached FAST-LIO2 |
+
+`mat_pre.txt` is the ground truth for FAST-LIO2 throughput: it is written by the
+estimator itself and cannot be confused with what the exporter or the browser
+received. Its path is `DEBUG_FILE_DIR("mat_pre.txt")` =
+`ROOT_DIR + "/Log/"`, i.e. **the workspace `scripts/fastlio2_ws.sh` selects**,
+not a fixed path.
+
+### 9.2 The two rates, measured
+
+| signal | value |
+| --- | ---: |
+| converter → FAST-LIO2 | **9,600 frames / 955 s = 10.05 Hz** (median interval rate 10.00, range 9.85–10.15, 0 zero-count intervals) |
+| FAST-LIO2 registered | **5,874 scans**, covering bag time **0.30 → 587.60 s** of 967.5 s = **60.7 %** |
+| effective registration rate | **6.15 Hz** over the 955 s sampled run (5,874 / 955 s) |
+| wall cost per registered scan | **163 ms** (955 s / 5,874) |
+| input rate | 10 Hz = 100 ms budget |
+
+So FAST-LIO2 consumed **61 % of the bag before the run ended**. The converter
+was clean (10.05 Hz, no gap) — **the estimator is the wall**, and it is 1.6× too
+slow for real time.
+
+### 9.3 Backlog, not skipped scans — and why that matters
+
+A frame-skipping estimator (processing newest, discarding old) would show
+**gaps** in `mat_pre` time: `dt = 0.2 s`, `0.3 s`, … Instead:
+
+| `mat_pre` interval statistic | value |
+| --- | ---: |
+| median `dt` | **0.100 s** (10.0 Hz) |
+| max `dt` | **0.107 s** |
+| intervals > 0.15 s | **0** |
+| intervals > 0.5 s | **0** |
+
+The 5,874 rows are a **contiguous prefix** of the bag with no holes, ending at
+t = 587.6 s. The `No point, skip this scan!` message appears **once**, at
+startup, not 3,700 times.
+
+The missing 3,726 frames (9,600 − 5,874) were therefore **still queued** when
+the run was torn down:
+
+```
+3,726 frames of bag ≈ 373 s of lag  ≈ 1.38 GB of CustomMsg
+      (19 B/point × ~19,968 points ≈ 379 KB per frame)
+```
+
+They fit because FAST-LIO2 subscribes with an unbounded queue:
+
+```cpp
+// slam_ws/src/FAST_LIO/src/laserMapping.cpp:845-848
+nh.subscribe(lid_topic, 200000, livox_pcl_cbk);   // 200,000 messages
+nh.subscribe(imu_topic, 200000, imu_cbk);
+```
+
+That is why the failure is invisible: `/Odometry` keeps publishing, the exporter
+reports `dropped=0, queue=0`, the DSM keeps growing, and the only symptom is
+that **the global map is ~6 minutes behind the bag** at the end and the last
+39 % of the walk is never mapped.
+
+### 9.4 What the dashboard showed
+
+| t (end of run) | value | meaning |
+| --- | ---: | --- |
+| `map.points` | 1,185,898 | 1,240 voxels/s (bench MAXN: 2,030/s, laptop: 2,090/s) |
+| `map.tiles` | 105 | map is still growing, not capped |
+| `map.trajectory_points` | 2,221 | ≈ 6 Hz of poses |
+| exporter `dropped` / `queue` | 0 / 0 | **no evidence of a problem** — the backlog is upstream of it |
+| live cloud | ~10 fps, ~20k pts | unaffected (the bridge reads `/livox/lidar` directly) |
+
+This is exactly the trap: every number the dashboard exposes looks healthy. Only
+the estimator's own log reveals the 39 % shortfall.
+
+### 9.5 The estimate itself was fine
+
+On the 61 % it did process:
+
+| check | value | verdict |
+| --- | ---: | --- |
+| \|g\| first / last | 9.8090 / 9.8090 m/s² | correct |
+| gravity drift over 587 s | **0.881°** | small |
+| position z span | −0.661 … +0.660 m (1.32 m) | level walk, no climb |
+| max inter-scan position jump | **0.079 m** | no divergence |
+| end pose | (2.64, −23.10, 0.62) m | agrees with the laptop run to 0.4–1.6 m over the same prefix |
+
+So this is **not** an estimator-quality problem and not a "map looks wrong"
+problem — it is a **deadline** problem. FAST-LIO2 is doing correct work, just
+not fast enough, and nothing tells you that.
+
+### 9.6 Why this run was slower than the bench (163 ms vs 99 ms)
+
+| comparison | ms/scan | ratio |
+| --- | ---: | ---: |
+| this full-bag run | **163** | 1.00 |
+| MAXN bench (§8, SLAM half) | 99 | 1.65× faster |
+| 5 W bench (§8, SLAM half) | 129 | 1.26× faster |
+
+It is slower than **either** measured mode, so it is not simply "the Nano was in
+5 W". Honest statement of what is and is not known:
+
+* the power mode **during this run could not be recovered** — `journalctl` has no
+  `nvpmodel` records for that window (the mode was changed afterwards, and the
+  Nano now reports MAXN);
+* the **full stack** was running (Flask, DSM worker, bridge, exporter), unlike
+  the SLAM-half bench;
+* the **Cloudflare tunnel was up** (`/tmp/lidar_cf_tunnel.log`, 06:50) —
+  `cloudflared` plus a browser tab is extra load the bench did not have;
+* the bag is read from the SD card (5.28 MB/s) while the map and DSM write to
+  the same card.
+
+Most likely it is a combination of a low-power mode and full-stack contention.
+The measurement that would settle it is the same bag with `nvpmodel` pinned and
+`top` sampled — which is what the proposed logger below does automatically.
+
+### 9.7 What to do about it (proposed, not implemented)
+
+**1. Record the evidence on every run.** `start_all.sh` should start a small
+sampler that writes `logs/run_<timestamp>/`:
+
+* `/api/status` at 1 Hz (cloud fps/points, SLAM status, pose age, map
+  points/tiles/trajectory, DSM cells/batches, `dropped`, `queue`);
+* per-process CPU %, RSS and swap from `/proc` for `fastlio_mapping`,
+  the converter, bridge, exporter, Flask and `dem_service`;
+* `nvpmodel -q`, `nproc`, `/sys/devices/system/cpu/online`, governor;
+* FAST-LIO2 backlog = converter frames delivered − `mat_pre` rows, plus
+  `mat_pre` Hz over sliding windows;
+* an end-of-run summary line such as
+  `FAST-LIO2 processed 5874 of 9600 scans (61.2 %), mean 163 ms/scan, backlog 373 s`.
+
+The `mat_pre` path must be resolved through `scripts/fastlio2_ws.sh`, never
+hardcoded, because the laptop (`~/pdal_dem/fastlio_ws`) and the Nano (`~/mx_ws`)
+differ.
+
+**2. Make the backlog visible instead of silent.** A 200,000-message queue
+(a) hides the shortfall and (b) holds ~1.4 GB of stale scans on a 3.9 GB board.
+Bounding it (e.g. 2–5, or `ros::TransportHints().tcpNoDelay()`) turns the same
+situation into an explicit "dropped N scans" line in the log, and caps memory.
+It does **not** make the Nano faster — it makes the failure honest.
+
+**3. Only then** decide whether the Nano needs to be faster (MAXN + full stack
+measured, cheaper `point_filter_num`, smaller `max_iteration`, or the laptop for
+long sessions). Shortening the queue first is what makes those experiments
+trustworthy.
+
+### 9.8 Reproducing this check on any run
+
+```bash
+# 1. where FAST-LIO2 wrote its state log for the workspace it used
+source scripts/fastlio2_ws.sh
+ws="$(fastlio2_find_workspace "$PWD")"
+ls -l "$ws/src/FAST_LIO/Log/mat_pre.txt"
+
+# 2. scans registered and the bag time they cover
+python3 - "$ws/src/FAST_LIO/Log/mat_pre.txt" <<'PY'
+import sys, numpy as np
+t = np.loadtxt(sys.argv[1], usecols=0)
+dt = np.diff(t)
+print("rows      :", len(t))
+print("bag t     : %.1f s" % t[-1])
+print("median dt : %.3f s  (%.2f Hz)" % (np.median(dt), 1/np.median(dt)))
+print("gaps>0.15s:", int((dt > 0.15).sum()), "  -> >0 means frames were SKIPPED")
+PY
+
+# 3. compare with the converter (input) rate
+rostopic hz /livox/lidar_custom -w 100
+```
+
+A `mat_pre` span that stops early with **zero gaps** is a backlog. A `mat_pre`
+span with **gaps** is frame skipping. The two have different fixes.

@@ -138,8 +138,10 @@ while :; do
   else
     RSS_KB=0; SWAP_KB=0
   fi
-  DELIVERED=$(grep -o '\[livox_pc2_to_custom\] [0-9]* frames' "$OUT/run.log" \
-              2>/dev/null | tail -1 | grep -o '[0-9]*' || echo 0)
+  DELIVERED=$(tr '\r' '\n' < "$OUT/run.log" 2>/dev/null \
+              | sed -n 's/.*\[livox_pc2_to_custom\] \([0-9][0-9]*\) frames.*/\1/p' \
+              | sort -n | tail -1)
+  [ -n "$DELIVERED" ] || DELIVERED=0
   [ -n "$DELIVERED" ] || DELIVERED=0
   AVAIL_MB=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
   SWAP_USED_MB=$(free -m 2>/dev/null | awk '/^Swap:/{print $3}')
@@ -205,8 +207,9 @@ done
 
 WALL=$(( $(date +%s) - T0 ))
 FINAL_REG=$(( $(wc -l < "$MATPRE" 2>/dev/null || echo 0) - START_REG ))
-FINAL_DELIVERED=$(grep -o '\[livox_pc2_to_custom\] [0-9]* frames' "$OUT/run.log" \
-                  2>/dev/null | tail -1 | grep -o '[0-9]*' || echo 0)
+FINAL_DELIVERED=$(tr '\r' '\n' < "$OUT/run.log" 2>/dev/null \
+                  | sed -n 's/.*\[livox_pc2_to_custom\] \([0-9][0-9]*\) frames.*/\1/p' \
+                  | sort -n | tail -1)
 [ -n "$FINAL_DELIVERED" ] || FINAL_DELIVERED=0
 
 say ""

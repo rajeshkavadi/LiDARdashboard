@@ -42,6 +42,10 @@
 #                  200000 for bag playback (process every recorded scan).
 #   IMU_QUEUE_SIZE  FAST-LIO2 IMU subscriber queue (default 200000).  Keep it
 #                  large: dropping IMU samples corrupts pre-integration.
+#   LIDAR_BUFFER_SIZE  FAST-LIO2's internal pending-scan buffer.  Default 3 in
+#                  live mode and 0 (= keep every scan, upstream) for bag
+#                  playback.  The subscriber queue does not bound this buffer,
+#                  so it is the real limit on how stale the map can get.
 #
 # Machine-specific settings (workspace path, sensor IPs, Python 3) come from a
 # profile in scripts/profiles/ (--nano, --laptop, --profile=<name>) and can be
@@ -149,8 +153,10 @@ SLAM_VERIFY="${SLAM_VERIFY:-1}"
 # (use `rosbag play -r 0.6` to give a slow host more time instead).
 if [ "$MODE" = "live" ]; then
   LIDAR_QUEUE_SIZE="${LIDAR_QUEUE_SIZE:-3}"
+  LIDAR_BUFFER_SIZE="${LIDAR_BUFFER_SIZE:-3}"
 else
   LIDAR_QUEUE_SIZE="${LIDAR_QUEUE_SIZE:-200000}"
+  LIDAR_BUFFER_SIZE="${LIDAR_BUFFER_SIZE:-0}"
 fi
 IMU_QUEUE_SIZE="${IMU_QUEUE_SIZE:-200000}"
 
@@ -363,7 +369,7 @@ if [ "$BACKEND" = "fastlio2" ]; then
   echo "[slam] message package: $FASTLIO_MSG_PKG"
   echo "[slam] launch: lidar_slam_bridge mid360_slam_web.launch (converter + laserMapping + exporter)"
   echo "[slam] mode: $MODE; loop closure: $([ "$LOOP_CLOSURE" = "1" ] && echo on || echo off)"
-  echo "[slam] queues: lidar=$LIDAR_QUEUE_SIZE imu=$IMU_QUEUE_SIZE"
+  echo "[slam] queues: lidar=$LIDAR_QUEUE_SIZE imu=$IMU_QUEUE_SIZE lidar_buffer=$LIDAR_BUFFER_SIZE"
   echo "[slam] config: $(lidar_env_summary)"
 
   if [ "$CHECK_ONLY" = 1 ]; then
@@ -383,6 +389,7 @@ if [ "$BACKEND" = "fastlio2" ]; then
                 "custom_msg_pkg:=$FASTLIO_MSG_PKG"
                 "lidar_queue_size:=$LIDAR_QUEUE_SIZE"
                 "imu_queue_size:=$IMU_QUEUE_SIZE"
+                "lidar_buffer_size:=$LIDAR_BUFFER_SIZE"
                 "loop_closure:=$([ "$LOOP_CLOSURE" = "1" ] && echo true || echo false)")
   if [ -n "${LIDAR_TOPIC:-}" ]; then
     FASTLIO_ARGS+=("input_topic:=$LIDAR_TOPIC")

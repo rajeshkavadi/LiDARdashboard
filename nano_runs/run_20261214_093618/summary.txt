@@ -1,0 +1,20 @@
+bench: jetson_clocks NOT applied (set APPLY_CLOCKS=1 to apply)
+bench: workspace=/home/nvidia/mx_ws
+bench: mat_pre=/home/nvidia/mx_ws/src/FAST_LIO/Log/mat_pre.txt
+bench: starting full stack (NO_TUNNEL=1, no browser)
+bench: bag finished and registered scans stopped rising
+
+=== RESULT =================================================
+wall_time_s            1021
+delivered_scans        9650
+registered_scans       6965
+throughput_hz          6.822   (registered / wall)
+mean_scan_cost_ms      146.6
+backlog_scans          2685
+max_lag_s              0.401
+max_fastlio_rss_mb     434
+min_available_ram_mb   1709
+max_swap_used_mb       511
+samples                /home/nvidia/sayooj/LiDARdashboard/logs/run_20261214_093618/samples.txt
+============================================================
+bench: stack stopped; artifacts in /home/nvidia/sayooj/LiDARdashboard/logs/run_20261214_093618

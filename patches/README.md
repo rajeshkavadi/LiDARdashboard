@@ -99,5 +99,41 @@ i.e. `~/pdal_dem/fastlio_ws`, **not** this checkout's `slam_ws` (whose
 `devel/lib/fast_lio/` is empty). Its `CMakeCache.txt` says
 `CMAKE_BUILD_TYPE:STRING=Release`, the source is FAST_LIO `7cc4175` **plus this
 patch plus local modifications in `src/preprocess.cpp`/`src/preprocess.h`**
-that are not part of this repository. The patch has not been applied or built
-on the Jetson Nano.
+that are not part of this repository.
+
+**2026-12-14:** this patch (and the one below) is now applied and built on the
+Jetson Nano (`~/mx_ws`, `livox_ros_driver2`, Release).
+
+## `fastlio_lidar_buffer_cap.patch`
+
+**What it changes.** Adds `common/lidar_buffer_size` (default `0` = off) and a
+cap on FAST-LIO2's internal pending-scan list (`lidar_buffer` in
+`src/laserMapping.cpp`). That list is **not** the ROS subscriber queue: the
+callbacks return as soon as a scan is preprocessed, so the queue rarely fills
+while the list grows without limit. Measured on the Nano (2026-12-14): with
+`lidar_queue_size=3` and no cap the map still fell **293 s** behind the sensor
+and used 1,013 MB RSS; with a cap of 3 the lag stayed **≤ 0.4 s**, RSS was
+434 MB, 72 % of scans were processed (28 % dropped), and the map covered the
+whole 967 s bag. See `report_nano.md`.
+
+When the list is full the node drops the **oldest** scan and logs
+`lidar buffer full (N), dropping oldest scan; dropped M` (one line per 100).
+IMU handling is untouched.
+
+**Source revision it applies to.** Applies **on top of**
+`fastlio_queue_sizes.patch` in the same tree (`src/laserMapping.cpp`).
+
+**Apply and build:**
+
+```bash
+cd slam_ws/src/FAST_LIO
+git apply ../../../patches/fastlio_queue_sizes.patch
+git apply ../../../patches/fastlio_lidar_buffer_cap.patch
+cd ../.. && catkin_make -DCMAKE_BUILD_TYPE=Release
+```
+
+The launch file passes `lidar_buffer_size:=...`, and `start_slam.sh` defaults it
+to **3** in live mode and **0** (off) for bag playback; override with
+`LIDAR_BUFFER_SIZE=<n>`. For a whole bag on a slow host use
+`LIDAR_BUFFER_SIZE=3` (current map, some scans dropped) or `BAG_RATE=0.65`
+(every scan, slower playback).

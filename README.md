@@ -367,6 +367,17 @@ drops the *oldest* scans (ROS behaviour) instead of holding ~1.4 GB of stale
 * The **IMU** queue is deliberately not lowered: dropping IMU samples corrupts
   the pre-integration interval. It is configurable but stays large.
 
+The subscriber queue is **not** what bounds staleness. FAST-LIO2's callbacks
+return after preprocessing and put the scan in an internal list, so the node
+falls behind in that list even when the ROS queue is small. The list is now
+bounded by `lidar_buffer_size` (`common/lidar_buffer_size`, patch
+`patches/fastlio_lidar_buffer_cap.patch`): **live 3**, **bag 0 = off**;
+override with `LIDAR_BUFFER_SIZE`. A full list drops the *oldest* scan and logs
+it. Measured on the Jetson Nano with a 967 s bag: queue 3 + no cap left the map
+293 s behind; queue 3 + buffer 3 kept lag ≤ 0.4 s, used 434 MB instead of
+1,013 MB, and mapped the whole bag with 72 % of the scans. Details in
+`report_nano.md`.
+
 ### 9.3 TOP view point size
 
 TOP uses an `OrthographicCamera`, and three.js r128 applies `sizeAttenuation`

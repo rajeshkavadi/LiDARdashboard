@@ -27,6 +27,12 @@
        but not lowered by default. -->
   <arg name="lidar_queue_size" default="200000" />
   <arg name="imu_queue_size" default="200000" />
+  <!-- FAST-LIO2 keeps a scan that arrives while it is still processing one, in
+       an internal deque that the subscriber queue does not bound (the callback
+       returns as soon as the scan is preprocessed).  0 keeps every scan
+       (upstream, offline replay); live mode passes a small bound so a slow
+       host drops the OLDEST scans and the map stays at the current time. -->
+  <arg name="lidar_buffer_size" default="0" />
   <!-- Off by default: the pose-graph correction rebuilds the whole map and
        resets the DSM. Enable explicitly with loop_closure:=true. -->
   <arg name="loop_closure" default="false" />
@@ -47,6 +53,7 @@
             file="$(find lidar_slam_bridge)/config/mid360_web.yaml" />
   <param name="common/lid_queue_size" type="int" value="$(arg lidar_queue_size)" />
   <param name="common/imu_queue_size" type="int" value="$(arg imu_queue_size)" />
+  <param name="common/lidar_buffer_size" type="int" value="$(arg lidar_buffer_size)" />
   <param name="feature_extract_enable" type="bool" value="0" />
   <param name="point_filter_num" type="int" value="3" />
   <param name="max_iteration" type="int" value="3" />

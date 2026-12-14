@@ -1,0 +1,120 @@
+08:40:54 t=  11s delivered=     0 registered=     0 dreg=   0 rate=  0.00Hz lag_s=nan cloud_fps=0.0 map_pts=0 traj_pts=0 dsm=0 rss_mb=0 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=2042 slam=offline
+08:41:05 t=  21s delivered=     0 registered=    77 dreg=  77 rate=  7.70Hz lag_s=-0.1 cloud_fps=10.13 map_pts=36402 traj_pts=8 dsm=1264 rss_mb=196 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1801 slam=mapping
+08:41:15 t=  32s delivered=     0 registered=   181 dreg= 104 rate=  9.45Hz lag_s=-0.1 cloud_fps=10.06 map_pts=55436 traj_pts=8 dsm=1556 rss_mb=198 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1797 slam=mapping
+08:41:25 t=  42s delivered=     0 registered=   284 dreg= 103 rate= 10.30Hz lag_s=-0.1 cloud_fps=9.94 map_pts=65947 traj_pts=9 dsm=1600 rss_mb=199 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1794 slam=mapping
+08:41:36 t=  52s delivered=     0 registered=   388 dreg= 104 rate= 10.40Hz lag_s=-0.1 cloud_fps=9.91 map_pts=73045 traj_pts=15 dsm=1625 rss_mb=199 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1796 slam=mapping
+08:41:46 t=  63s delivered=     0 registered=   491 dreg= 103 rate=  9.36Hz lag_s=-0.1 cloud_fps=10.02 map_pts=85992 traj_pts=51 dsm=1809 rss_mb=201 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1788 slam=mapping
+08:41:56 t=  73s delivered=     0 registered=   595 dreg= 104 rate= 10.40Hz lag_s=-0.1 cloud_fps=9.87 map_pts=124321 traj_pts=149 dsm=2583 rss_mb=202 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1784 slam=mapping
+08:42:07 t=  83s delivered=     0 registered=   699 dreg= 104 rate= 10.40Hz lag_s=-0.0 cloud_fps=10.02 map_pts=156277 traj_pts=225 dsm=3403 rss_mb=211 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1778 slam=mapping
+08:42:17 t=  94s delivered=     0 registered=   803 dreg= 104 rate=  9.45Hz lag_s=-0.0 cloud_fps=9.9 map_pts=176398 traj_pts=268 dsm=3545 rss_mb=211 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1772 slam=mapping
+08:42:28 t= 104s delivered=     0 registered=   908 dreg= 105 rate= 10.50Hz lag_s=0.0 cloud_fps=10.03 map_pts=197278 traj_pts=286 dsm=3909 rss_mb=213 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1773 slam=mapping
+08:42:38 t= 115s delivered=     0 registered=  1012 dreg= 104 rate=  9.45Hz lag_s=-0.0 cloud_fps=10.05 map_pts=211867 traj_pts=325 dsm=3928 rss_mb=214 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1767 slam=mapping
+08:42:48 t= 125s delivered=     0 registered=  1100 dreg=  88 rate=  8.80Hz lag_s=1.501 cloud_fps=9.91 map_pts=246732 traj_pts=398 dsm=4213 rss_mb=222 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1760 slam=mapping
+08:42:59 t= 135s delivered=     0 registered=  1178 dreg=  78 rate=  7.80Hz lag_s=4.0 cloud_fps=9.91 map_pts=273276 traj_pts=442 dsm=4326 rss_mb=233 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1747 slam=mapping
+08:43:09 t= 146s delivered=     0 registered=  1243 dreg=  65 rate=  5.91Hz lag_s=7.8 cloud_fps=10.06 map_pts=309909 traj_pts=507 dsm=4690 rss_mb=240 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1745 slam=mapping
+08:43:19 t= 156s delivered=     0 registered=  1308 dreg=  65 rate=  6.50Hz lag_s=11.6 cloud_fps=9.98 map_pts=348344 traj_pts=572 dsm=5097 rss_mb=251 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1731 slam=mapping
+08:43:30 t= 166s delivered=     0 registered=  1369 dreg=  61 rate=  6.10Hz lag_s=15.9 cloud_fps=9.87 map_pts=390865 traj_pts=633 dsm=5449 rss_mb=277 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1704 slam=mapping
+08:43:40 t= 177s delivered=     0 registered=  1428 dreg=  59 rate=  5.36Hz lag_s=20.5 cloud_fps=10.0 map_pts=430871 traj_pts=692 dsm=5827 rss_mb=290 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1688 slam=mapping
+08:43:51 t= 187s delivered=     0 registered=  1483 dreg=  55 rate=  5.50Hz lag_s=25.3 cloud_fps=10.04 map_pts=464551 traj_pts=747 dsm=6054 rss_mb=303 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1681 slam=mapping
+08:44:01 t= 198s delivered=     0 registered=  1540 dreg=  57 rate=  5.18Hz lag_s=30.2 cloud_fps=10.08 map_pts=495018 traj_pts=804 dsm=6253 rss_mb=314 fastlio_swap_mb=0 sys_swap_mb=222 avail_mb=1670 slam=mapping
+08:44:12 t= 208s delivered=     0 registered=  1599 dreg=  59 rate=  5.90Hz lag_s=34.6 cloud_fps=10.08 map_pts=527335 traj_pts=848 dsm=6615 rss_mb=328 fastlio_swap_mb=0 sys_swap_mb=223 avail_mb=1654 slam=mapping
+08:44:22 t= 219s delivered=     0 registered=  1657 dreg=  58 rate=  5.27Hz lag_s=39.3 cloud_fps=9.92 map_pts=543941 traj_pts=853 dsm=6680 rss_mb=341 fastlio_swap_mb=0 sys_swap_mb=223 avail_mb=1643 slam=mapping
+08:44:32 t= 229s delivered=     0 registered=  1716 dreg=  59 rate=  5.90Hz lag_s=44.0 cloud_fps=10.04 map_pts=555063 traj_pts=855 dsm=6685 rss_mb=350 fastlio_swap_mb=0 sys_swap_mb=223 avail_mb=1628 slam=mapping
+08:44:43 t= 239s delivered=2
+2200 registered=  1775 dreg=  59 rate=  5.90Hz lag_s=48.4 cloud_fps=10.01 map_pts=577036 traj_pts=909 dsm=6727 rss_mb=359 fastlio_swap_mb=0 sys_swap_mb=223 avail_mb=1624 slam=mapping
+08:44:53 t= 250s delivered=2
+2200 registered=  1834 dreg=  59 rate=  5.36Hz lag_s=52.799 cloud_fps=10.03 map_pts=604526 traj_pts=969 dsm=7092 rss_mb=389 fastlio_swap_mb=0 sys_swap_mb=223 avail_mb=1592 slam=mapping
+08:45:04 t= 260s delivered=2
+2200 registered=  1893 dreg=  59 rate=  5.90Hz lag_s=57.201 cloud_fps=10.04 map_pts=635021 traj_pts=1028 dsm=7354 rss_mb=396 fastlio_swap_mb=0 sys_swap_mb=224 avail_mb=1585 slam=mapping
+08:45:14 t= 271s delivered=2
+2200 registered=  1953 dreg=  60 rate=  5.45Hz lag_s=61.7 cloud_fps=9.88 map_pts=666935 traj_pts=1088 dsm=7631 rss_mb=414 fastlio_swap_mb=0 sys_swap_mb=224 avail_mb=1563 slam=mapping
+08:45:24 t= 281s delivered=2
+2200 registered=  2013 dreg=  60 rate=  6.00Hz lag_s=66.101 cloud_fps=9.96 map_pts=700077 traj_pts=1148 dsm=7905 rss_mb=432 fastlio_swap_mb=0 sys_swap_mb=224 avail_mb=1539 slam=mapping
+08:45:35 t= 291s delivered=2
+2200 registered=  2078 dreg=  65 rate=  6.50Hz lag_s=70.001 cloud_fps=10.09 map_pts=734821 traj_pts=1213 dsm=8182 rss_mb=480 fastlio_swap_mb=0 sys_swap_mb=224 avail_mb=1496 slam=mapping
+08:45:45 t= 302s delivered=2
+2200 registered=  2146 dreg=  68 rate=  6.18Hz lag_s=73.6 cloud_fps=10.06 map_pts=771673 traj_pts=1281 dsm=8600 rss_mb=481 fastlio_swap_mb=0 sys_swap_mb=224 avail_mb=1489 slam=mapping
+08:45:56 t= 312s delivered=2
+2200 registered=  2218 dreg=  72 rate=  7.20Hz lag_s=76.801 cloud_fps=10.03 map_pts=801322 traj_pts=1312 dsm=8923 rss_mb=477 fastlio_swap_mb=0 sys_swap_mb=225 avail_mb=1489 slam=mapping
+08:46:06 t= 323s delivered=2
+2200 registered=  2282 dreg=  64 rate=  5.82Hz lag_s=80.801 cloud_fps=10.02 map_pts=821510 traj_pts=1359 dsm=9057 rss_mb=489 fastlio_swap_mb=0 sys_swap_mb=225 avail_mb=1477 slam=mapping
+08:46:16 t= 333s delivered=2
+2200 registered=  2350 dreg=  68 rate=  6.80Hz lag_s=84.501 cloud_fps=9.89 map_pts=836547 traj_pts=1391 dsm=9071 rss_mb=501 fastlio_swap_mb=0 sys_swap_mb=225 avail_mb=1466 slam=mapping
+08:46:27 t= 343s delivered=2
+2200 registered=  2413 dreg=  63 rate=  6.30Hz lag_s=88.399 cloud_fps=10.07 map_pts=849517 traj_pts=1397 dsm=9141 rss_mb=513 fastlio_swap_mb=0 sys_swap_mb=226 avail_mb=1451 slam=mapping
+08:46:37 t= 354s delivered=2
+2200 registered=  2478 dreg=  65 rate=  5.91Hz lag_s=92.399 cloud_fps=10.06 map_pts=859836 traj_pts=1411 dsm=9160 rss_mb=526 fastlio_swap_mb=0 sys_swap_mb=226 avail_mb=1438 slam=mapping
+08:46:47 t= 364s delivered=2
+2200 registered=  2540 dreg=  62 rate=  6.20Hz lag_s=96.501 cloud_fps=10.04 map_pts=873785 traj_pts=1442 dsm=9197 rss_mb=533 fastlio_swap_mb=0 sys_swap_mb=226 avail_mb=1430 slam=mapping
+08:46:58 t= 374s delivered=2
+2200 registered=  2602 dreg=  62 rate=  6.20Hz lag_s=100.8 cloud_fps=9.93 map_pts=886396 traj_pts=1464 dsm=9238 rss_mb=542 fastlio_swap_mb=0 sys_swap_mb=226 avail_mb=1422 slam=mapping
+08:47:08 t= 385s delivered=2
+2200 registered=  2663 dreg=  61 rate=  5.55Hz lag_s=105.1 cloud_fps=10.16 map_pts=900859 traj_pts=1519 dsm=9271 rss_mb=550 fastlio_swap_mb=0 sys_swap_mb=226 avail_mb=1412 slam=mapping
+08:47:19 t= 395s delivered=2
+2200 registered=  2722 dreg=  59 rate=  5.90Hz lag_s=109.401 cloud_fps=10.03 map_pts=912316 traj_pts=1526 dsm=9336 rss_mb=555 fastlio_swap_mb=0 sys_swap_mb=227 avail_mb=1407 slam=mapping
+08:47:29 t= 406s delivered=2
+2200 registered=  2783 dreg=  61 rate=  5.55Hz lag_s=113.801 cloud_fps=9.91 map_pts=922375 traj_pts=1552 dsm=9363 rss_mb=564 fastlio_swap_mb=0 sys_swap_mb=227 avail_mb=1398 slam=mapping
+08:47:40 t= 416s delivered=2
+2200 registered=  2849 dreg=  66 rate=  6.60Hz lag_s=117.7 cloud_fps=10.07 map_pts=935911 traj_pts=1591 dsm=9405 rss_mb=574 fastlio_swap_mb=0 sys_swap_mb=228 avail_mb=1388 slam=mapping
+08:47:50 t= 427s delivered=2
+2200 registered=  2919 dreg=  70 rate=  6.36Hz lag_s=121.101 cloud_fps=10.07 map_pts=948622 traj_pts=1642 dsm=9456 rss_mb=594 fastlio_swap_mb=0 sys_swap_mb=228 avail_mb=1367 slam=mapping
+08:48:01 t= 437s delivered=2
+2200 registered=  2983 dreg=  64 rate=  6.40Hz lag_s=125.1 cloud_fps=9.92 map_pts=964305 traj_pts=1706 dsm=9512 rss_mb=638 fastlio_swap_mb=0 sys_swap_mb=230 avail_mb=1325 slam=mapping
+08:48:11 t= 448s delivered=2
+2200 registered=  3052 dreg=  69 rate=  6.27Hz lag_s=129.001 cloud_fps=9.88 map_pts=985415 traj_pts=1775 dsm=9768 rss_mb=646 fastlio_swap_mb=0 sys_swap_mb=230 avail_mb=1315 slam=mapping
+08:48:22 t= 458s delivered=2
+2200 registered=  3118 dreg=  66 rate=  6.60Hz lag_s=132.7 cloud_fps=10.02 map_pts=1008753 traj_pts=1841 dsm=10007 rss_mb=640 fastlio_swap_mb=0 sys_swap_mb=232 avail_mb=1323 slam=mapping
+08:48:32 t= 469s delivered=2
+4450 registered=  3181 dreg=  63 rate=  5.73Hz lag_s=136.801 cloud_fps=9.92 map_pts=1031798 traj_pts=1904 dsm=10251 rss_mb=648 fastlio_swap_mb=0 sys_swap_mb=232 avail_mb=1315 slam=mapping
+08:48:42 t= 479s delivered=2
+4450 registered=  3243 dreg=  62 rate=  6.20Hz lag_s=140.999 cloud_fps=9.9 map_pts=1056236 traj_pts=1966 dsm=10509 rss_mb=661 fastlio_swap_mb=0 sys_swap_mb=233 avail_mb=1302 slam=mapping
+08:48:53 t= 489s delivered=2
+4450 registered=  3304 dreg=  61 rate=  6.10Hz lag_s=145.3 cloud_fps=9.92 map_pts=1083653 traj_pts=2027 dsm=10687 rss_mb=672 fastlio_swap_mb=0 sys_swap_mb=233 avail_mb=1289 slam=mapping
+08:49:03 t= 500s delivered=2
+4450 registered=  3365 dreg=  61 rate=  5.55Hz lag_s=149.601 cloud_fps=9.9 map_pts=1105284 traj_pts=2070 dsm=10894 rss_mb=686 fastlio_swap_mb=0 sys_swap_mb=233 avail_mb=1275 slam=mapping
+08:49:14 t= 510s delivered=2
+4450 registered=  3425 dreg=  60 rate=  6.00Hz lag_s=154.001 cloud_fps=10.04 map_pts=1119849 traj_pts=2090 dsm=10928 rss_mb=702 fastlio_swap_mb=0 sys_swap_mb=235 avail_mb=1263 slam=mapping
+08:49:24 t= 521s delivered=2
+4450 registered=  3488 dreg=  63 rate=  5.73Hz lag_s=158.101 cloud_fps=9.87 map_pts=1136948 traj_pts=2137 dsm=10986 rss_mb=718 fastlio_swap_mb=0 sys_swap_mb=237 avail_mb=1246 slam=mapping
+08:49:34 t= 531s delivered=2
+4450 registered=  3552 dreg=  64 rate=  6.40Hz lag_s=162.101 cloud_fps=9.89 map_pts=1149545 traj_pts=2143 dsm=11070 rss_mb=735 fastlio_swap_mb=0 sys_swap_mb=237 avail_mb=1230 slam=mapping
+08:49:45 t= 541s delivered=2
+4450 registered=  3615 dreg=  63 rate=  6.30Hz lag_s=166.201 cloud_fps=9.91 map_pts=1158719 traj_pts=2154 dsm=11093 rss_mb=746 fastlio_swap_mb=0 sys_swap_mb=239 avail_mb=1221 slam=mapping
+08:49:55 t= 552s delivered=2
+4450 registered=  3679 dreg=  64 rate=  5.82Hz lag_s=170.201 cloud_fps=10.01 map_pts=1168851 traj_pts=2186 dsm=11120 rss_mb=760 fastlio_swap_mb=0 sys_swap_mb=239 avail_mb=1207 slam=mapping
+08:50:06 t= 562s delivered=2
+4450 registered=  3744 dreg=  65 rate=  6.50Hz lag_s=174.0 cloud_fps=10.02 map_pts=1176295 traj_pts=2188 dsm=11147 rss_mb=772 fastlio_swap_mb=0 sys_swap_mb=239 avail_mb=1194 slam=mapping
+08:50:16 t= 573s delivered=2
+4450 registered=  3810 dreg=  66 rate=  6.00Hz lag_s=177.9 cloud_fps=10.0 map_pts=1182306 traj_pts=2196 dsm=11153 rss_mb=789 fastlio_swap_mb=0 sys_swap_mb=240 avail_mb=1184 slam=mapping
+08:50:26 t= 583s delivered=2
+4450 registered=  3878 dreg=  68 rate=  6.80Hz lag_s=181.498 cloud_fps=9.88 map_pts=1188881 traj_pts=2232 dsm=11164 rss_mb=798 fastlio_swap_mb=0 sys_swap_mb=240 avail_mb=1174 slam=mapping
+08:50:37 t= 593s delivered=2
+4450 registered=  3945 dreg=  67 rate=  6.70Hz lag_s=185.301 cloud_fps=10.06 map_pts=1196763 traj_pts=2282 dsm=11176 rss_mb=810 fastlio_swap_mb=0 sys_swap_mb=241 avail_mb=1161 slam=mapping
+08:50:47 t= 604s delivered=2
+4450 registered=  4012 dreg=  67 rate=  6.09Hz lag_s=189.001 cloud_fps=10.07 map_pts=1204217 traj_pts=2295 dsm=11197 rss_mb=814 fastlio_swap_mb=0 sys_swap_mb=241 avail_mb=1156 slam=mapping
+08:50:58 t= 614s delivered=2
+4450 registered=  4077 dreg=  65 rate=  6.50Hz lag_s=192.901 cloud_fps=10.09 map_pts=1212777 traj_pts=2333 dsm=11215 rss_mb=814 fastlio_swap_mb=0 sys_swap_mb=241 avail_mb=1157 slam=mapping
+08:51:08 t= 625s delivered=2
+4450 registered=  4141 dreg=  64 rate=  5.82Hz lag_s=196.801 cloud_fps=9.9 map_pts=1218851 traj_pts=2339 dsm=11228 rss_mb=814 fastlio_swap_mb=0 sys_swap_mb=241 avail_mb=1156 slam=mapping
+08:51:18 t= 635s delivered=2
+4450 registered=  4205 dreg=  64 rate=  6.40Hz lag_s=200.901 cloud_fps=10.06 map_pts=1224595 traj_pts=2371 dsm=11248 rss_mb=858 fastlio_swap_mb=0 sys_swap_mb=242 avail_mb=1111 slam=mapping
+08:51:29 t= 645s delivered=2
+4450 registered=  4271 dreg=  66 rate=  6.60Hz lag_s=204.601 cloud_fps=10.01 map_pts=1231695 traj_pts=2394 dsm=11261 rss_mb=858 fastlio_swap_mb=0 sys_swap_mb=242 avail_mb=1111 slam=mapping
+08:51:39 t= 656s delivered=2
+4450 registered=  4337 dreg=  66 rate=  6.00Hz lag_s=208.501 cloud_fps=10.0 map_pts=1237168 traj_pts=2418 dsm=11266 rss_mb=858 fastlio_swap_mb=0 sys_swap_mb=243 avail_mb=1112 slam=mapping
+08:51:50 t= 666s delivered=2
+4450 registered=  4404 dreg=  67 rate=  6.70Hz lag_s=212.4 cloud_fps=10.06 map_pts=1241257 traj_pts=2439 dsm=11268 rss_mb=859 fastlio_swap_mb=0 sys_swap_mb=243 avail_mb=1111 slam=mapping
+08:52:00 t= 677s delivered=2
+4450 registered=  4470 dreg=  66 rate=  6.00Hz lag_s=216.001 cloud_fps=10.04 map_pts=1245004 traj_pts=2467 dsm=11272 rss_mb=865 fastlio_swap_mb=0 sys_swap_mb=244 avail_mb=1105 slam=mapping
+08:52:11 t= 687s delivered=2
+4450 registered=  4536 dreg=  66 rate=  6.60Hz lag_s=220.0 cloud_fps=10.01 map_pts=1252977 traj_pts=2516 dsm=11335 rss_mb=871 fastlio_swap_mb=0 sys_swap_mb=244 avail_mb=1098 slam=mapping
+08:52:21 t= 698s delivered=2
+6700 registered=  4599 dreg=  63 rate=  5.73Hz lag_s=224.101 cloud_fps=10.01 map_pts=1259144 traj_pts=2579 dsm=11382 rss_mb=877 fastlio_swap_mb=0 sys_swap_mb=245 avail_mb=1093 slam=mapping
+08:52:31 t= 708s delivered=2
+6700 registered=  4663 dreg=  64 rate=  6.40Hz lag_s=228.301 cloud_fps=10.05 map_pts=1269588 traj_pts=2642 dsm=11413 rss_mb=881 fastlio_swap_mb=0 sys_swap_mb=247 avail_mb=1090 slam=mapping
+08:52:42 t= 719s delivered=2
+6700 registered=  4728 dreg=  65 rate=  5.91Hz lag_s=232.101 cloud_fps=10.12 map_pts=1280646 traj_pts=2708 dsm=11462 rss_mb=885 fastlio_swap_mb=0 sys_swap_mb=247 avail_mb=1089 slam=mapping
+08:52:52 t= 729s delivered=2
+6700 registered=  4796 dreg=  68 rate=  6.80Hz lag_s=235.701 cloud_fps=10.08 map_pts=1292426 traj_pts=2776 dsm=11505 rss_mb=889 fastlio_swap_mb=0 sys_swap_mb=248 avail_mb=1081 slam=mapping
+08:53:03 t= 739s delivered=2
+6700 registered=  4863 dreg=  67 rate=  6.70Hz lag_s=239.401 cloud_fps=9.96 map_pts=1305655 traj_pts=2843 dsm=11523 rss_mb=897 fastlio_swap_mb=0 sys_swap_mb=248 avail_mb=1073 slam=mapping

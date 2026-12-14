@@ -1,1 +1,433 @@
+# Answers: FAST-LIO2 on the Nano, per-stage latency, RAM/disk, and TOP vs FREE density
+
+Written 2026-12-13 from this checkout (`AGENTS.md`, `nano_deployment_report.md`,
+`optimization.md`, `README.md`, and the actual Python/JS sources).
+
+> **Read this first — what is measured and what is not.**
+>
+> * All runtime numbers below were measured on the **laptop** (x86-64, Ubuntu
+>   18.04, ROS Melodic) in the sessions recorded in `AGENTS.md`.
+> * **There is no Nano runtime benchmark in this repository.** The newest Nano
+>   document (`nano_deployment_report.md`, 2026-12-11) explicitly says: *"No
+>   parity measurement of throughput, map or DSM on aarch64"* and *"Nothing has
+>   been executed yet"* (no webapp, SLAM, bag or live run). The only Nano
+>   numbers that exist are build/environment facts (Release build, 7 min 14 s
+>   with `-j1`, `nproc=2`, ~2.3 GB available RAM).
+> * So every "on the Nano" statement below is either a **structural
+>   consequence of the code** or an **explicit estimate**, and is labelled that
+>   way. No Nano throughput/latency number is claimed.
+
+---
+
+## 1. "Why is the FAST-LIO2 global map slow on the Nano?"
+
+### 1.1 First, what "global map" means here
+
+There are three different things called "the map", and they have different
+costs:
+
+| Thing | Where it lives | What drives its update rate |
+|---|---|---|
+| FAST-LIO2's internal local map (ikd-Tree) | inside `fastlio_mapping` | every registered scan |
+| The exported global map (voxel tiles) | `slam_web_bridge.py` → `map_ingest` → `map_hub` → browser | every `/cloud_registered` frame, **only new voxels** |
+| The DSM grid | `dem_service.py` | every flushed batch of new map tiles |
+
+The dashboard's GLOBAL MAP is the second one. It is **not** a separate SLAM
+process and it does not do its own registration: it can only grow as fast as
+FAST-LIO2 publishes `/cloud_registered`.
+
+### 1.2 The actual mechanism
+
+```
+/livox/lidar  (10 Hz)
+   → livox_pc2_to_custom.py      (converter)
+   → FAST-LIO2 laserMapping       ← the heavy, single-threaded stage
+        /Odometry, /cloud_registered
+   → slam_web_bridge.py           (voxel de-dup, 20 m tiles)
+   → TCP 127.0.0.1:8766
+   → Flask map_ingest / map_hub
+   → /ws/map → browser
+```
+
+If FAST-LIO2 processes fewer than 10 scans per second, everything downstream
+runs at that lower rate: fewer poses, fewer registered clouds, fewer new voxel
+tiles. The browser map then looks like it is "slow", even though the browser,
+the WebSocket and the voxel code are not the bottleneck.
+
+Concrete evidence from this repo:
+
+* The pipeline consumes **one** LiDAR stream at 10 Hz. `rosbag play` replays
+  the bag at wall-clock rate, and the driver publishes at `publish_freq=10.0`
+  (`scripts/start_live.sh`).
+* FAST-LIO2's subscriber/converters are small queues. The converter launches
+  with ROS defaults, and `slam_web_bridge.py` subscribes to
+  `/cloud_registered` with `queue_size=2` (`slam_web_bridge.py:169`). When the
+  estimator is slower than the sensor, ROS **drops** the queued scans; it does
+  not buffer them for later. That is why a slow estimator produces a
+  *decimated* map rather than a delayed complete one.
+* This has already been observed on the laptop: the 2026-12-08 run of the
+  967.5 s bag registered **2,163 states over 964 s = 2.24 Hz** (median dt
+  200 ms) because Flask + DSM + exporter + bridge were competing for 4 cores,
+  and the 2026-12-09/10 Release runs on the same bag reached **9.999 Hz**
+  (~100 ms per state). Same bag, same estimator: the difference was CPU
+  contention and build type. That is the exact failure mode to expect on a
+  Nano.
+
+### 1.3 Is this "a FAST-LIO2 bug"? No
+
+`AGENTS.md` (2026-12-09 loop-1 diagnostic) measured the same estimator on a
+clean run: gravity change 0.642°, return-to-start 0.063 m horizontal / 0.095 m
+vertical, ground plane 1.62° from map Z. FAST-LIO2 is accurate here; it is
+**throughput-bound**, not wrong.
+
+### 1.4 What is different on the Nano (structural, not measured)
+
+The Nano facts that exist in the repo:
+
+| Fact | Value | Source |
+|---|---|---|
+| CPU count seen by the build | `nproc=2` | `nano_deployment_report.md` §10 |
+| Free RAM during build | ~2.3 GB | same |
+| FAST-LIO2 build | Release, 885,776 B, 2026-12-11 | same |
+| Build time | 7 min 14 s with `-j1` | same |
+| Runtime measurement | **none** | same, §8 "Not tested" |
+
+The Nano is a 4× Cortex-A57 design at ~1.43 GHz with shared LPDDR4. On such a
+core, a single-threaded ESIKF + ikd-Tree doing ~20k points/frame is expected to
+be several times slower than the laptop core that produced 9.999 Hz. Treat
+"FAST-LIO2 will not sustain 10 Hz on the Nano" as an **estimate to verify**,
+not a measured fact. (Also `nproc=2` means the pipeline has effectively two
+hardware threads to share between ROS master, driver/converter, FAST-LIO2,
+exporter, Flask, DSM and any browser running locally.)
+
+Ranked by expected Nano cost, based on what the code actually does per frame:
+
+1. **FAST-LIO2** — dominant: preprocessing, ESIKF iterations, ikd-Tree
+   insert/query; single-threaded on aarch64 (`MP_EN` is not enabled in the ARM
+   branch of `CMakeLists.txt`). This sets the map's update rate.
+2. **Exporter voxel de-dup** — vectorised NumPy, `17.5 ms` per 19,968-point
+   scan on the laptop at 2 M existing keys (`AGENTS.md`). ARM NumPy will be
+   slower; it shares CPU with FAST-LIO2, so it both slows the map and steals
+   cycles from the estimator.
+3. **DSM worker** — `26 ms` median / `65–90 ms` p95 per 20k-point batch on the
+   laptop. It also competes for the same two cores.
+4. **Flask** — small now (`7.2 %` of one core with all three WebSockets on the
+   laptop), so unlikely to be the Nano problem, provided the `/ws/points`
+   busy-wait fix is in the build being run.
+5. **Local browser** — only if the dashboard is opened *on* the Nano. The
+   documented deployment is "backend on the Nano, browser on the laptop"
+   (`optimization.md` §8), which moves all WebGL/colour work off the Nano.
+
+Two Nano-specific traps already documented:
+
+* `OPENBLAS_CORETYPE=ARMV8` is required or Python 3 dies with `SIGILL` (set
+  automatically by `start_all.sh`/`start_slam.sh` on aarch64).
+* A Debug FAST-LIO2 build is refused (`exit 4`); the Release rebuild was done
+  on 2026-12-11.
+
+### 1.5 The map also "stops growing" by design
+
+Two bounded behaviours can look like slowness on a long run:
+
+* The exporter sends **only new voxels** at 0.15 m. Once an area is mapped,
+  rescanning it adds almost nothing, so a healthy map legitimately stops
+  changing.
+* `~max_voxels` defaults to **4,000,000** (~32 MB of int64 keys). When it is
+  reached, new voxels are dropped and a warning is logged **once**
+  (`slam_web_bridge.py:405-412`). On the 967 s laptop replay the map reached
+  2,022,203 points / 148 tiles, i.e. it never hit the cap — but a long Nano
+  run in a large area can.
+
+### 1.6 How to settle it on the Nano (commands)
+
+```bash
+# the real answer: is FAST-LIO2 processing 10 Hz or less?
+rostopic hz /livox/lidar /livox/lidar_custom /Odometry /cloud_registered
+# CPU split (which process is the wall)
+top -H -b -n1 | head -25
+tegrastats                       # RAM / EMC / thermal on Jetson
+curl -s http://127.0.0.1:5000/api/status | python3 -m json.tool
+```
+
+In `/api/status`, compare `cloud.fps` (live view) with the SLAM block's pose
+age and map counters. If `cloud.fps ≈ 10` but map points/trajectory grow slowly,
+the bottleneck is confirmed downstream of the driver, i.e. FAST-LIO2/exporter.
+
+---
+
+## 2. Per-stage latency: every number the repo actually has
+
+`AGENTS.md` has no single end-to-end latency trace. The numbers below are the
+measured per-stage costs from the 2026-12-09/10 sessions. "Latency" for a
+streaming pipeline is best read as *per-frame service time* plus the batching
+delay where a stage batches.
+
+### 2.1 Map path (what feeds GLOBAL MAP and the DSM)
+
+| Stage | Laptop measurement | Nano | Notes |
+|---|---|---|---|
+| Sensor accumulation → `/livox/lidar` | **100 ms** frame period (10 Hz) | same period | `publish_freq=10.0` in `start_live.sh`; the driver assembles ~100 ms of UDP points per message. Network itself is sub-ms on the dedicated NIC. |
+| `livox_pc2_to_custom.py` (PointCloud2 → CustomMsg) | **0.2 ms**/scan (fast pre-serialised path, 19,968 pts); was **44.8 ms** | not measured | Byte-identical output; Python 3 benchmark was 83.6 → 17.8 ms. |
+| FAST-LIO2 (one state) | **~100 ms** (9,999 states / 967.1 s = **9.999 Hz**), CPU ~74–90 % of one core | **not measured**; expected > 100 ms | This is throughput (it includes waiting for input), not pure compute; the repo has no internal timer instrumentation for the ESIKF. |
+| Exporter voxel insert + tile build | **17.5 ms**/scan at 2 M existing keys (was 243.2 ms) | not measured | Vectorised `slam_voxel.VoxelIndex`; 20 m tiles. |
+| Exporter → TCP 8766 → `map_ingest` | loopback, a few ms per tile message | not measured | Only new voxels are sent; steady-state deltas are small. |
+| `map_hub` → `/ws/map` snapshot | **0.1 ms** encode (reuses pre-encoded tile messages); was 27 ms for a 2 M-point map | not measured | The *transfer* is still ~32 MB for a 2 M-point map on connect. |
+| `/api/status` | **2.1 ms** (was 17.5 ms) | not measured | 2 s `/proc` scan cache. |
+| Flask total, all three WebSockets + status poll | **7.2 %** of one core (was 101 % with the busy-wait bug) | not measured | Measured with the real protocols at live rates. |
+
+End-to-end order of magnitude for the map on the laptop:
+`100 ms (sensor window) + 0.2 ms (converter) + ~100 ms (FAST-LIO2) + ~18 ms
+(exporter) + loopback/WebSocket` ≈ **~220–240 ms** from photons to tile bytes
+in the backend. This is a budget built from per-stage measurements, **not** a
+timestamped end-to-end trace.
+
+### 2.2 DSM branch (from the same map stream)
+
+| Stage | Laptop measurement | Notes |
+|---|---|---|
+| Batch threshold | 20,000 points **or** 2 s, whichever first | `--batch-points 20000`, `--flush-interval 2.0` |
+| Stage 1–5 compute (corridor → 0.3 m noise → rank-3 per cell → median-of-3 → pit/spike) | **26.3 ms median**, p95 **65–90 ms** per 20k batch | 74 batches of the Gate A map; Gate A live p95 77.7 ms |
+| `publish_latency_p95` reported in `/api/status` | **2.24 s** | This is **not** compute: it is the age of the oldest buffered point when the batch flushes, dominated by the 2 s batching interval at ~2,000 map points/s. |
+| GeoTIFF export | every 20 s; ~200 KB (218×248 Float32) | Written outside the grid lock since 2026-12-10. |
+
+### 2.3 Live view path (independent of SLAM)
+
+```
+/livox/lidar → ros_bridge.py → TCP 8765 → FrameHub → /ws/points → browser
+```
+
+| Stage | Value | Notes |
+|---|---|---|
+| Frame size / rate | 19,968 pts × 16 B ≈ **319 KB** per frame, 10 Hz ≈ **3.2 MB/s** per client | `LVP1`, x/y/z/intensity |
+| `ros_bridge` extraction | not benchmarked separately | vectorised NumPy (`np.frombuffer` + slice assignment); no per-point Python loop |
+| Bridge queue | max **2** frames, oldest dropped | `ros_bridge.py` `_on_cloud` |
+| FrameHub | keeps **only the newest** frame | slow browser skips frames, cannot slow ingest |
+| Browser `applyFrame` | not measured; a JS loop over the frame for colour | 20k points is far below the 120k default cap |
+
+The live view is roughly **one scan period (~100 ms) plus loopback/WebSocket
+transfer**. It does not wait for FAST-LIO2.
+
+### 2.4 Other measured performance facts (laptop)
+
+* Full 16-minute replay (`recording_204159`, Release FAST-LIO2, loop closure
+  off): 9,671 states / 967.1 s = **9.999 Hz**, 0 dropped, end-to-start
+  **0.0707 m horizontal / 0.1444 m 3-D**, gravity change **0.5765°**.
+* CPU (lifetime average) in a shorter run: `fastlio_mapping` **73.9 %**
+  (max 97.4 %, RSS 235 MB), Flask 20.6 % (before the serving fixes), exporter
+  4.1 %, DSM 3.3 %, converter 2.9 %.
+* RAM: **2.88 / 3.73 GB** used, **0.70 GB swap** on the laptop.
+* Browser (headless Firefox, laptop): ~**16 fps** in TOP at default framing,
+  ~**7–8 fps** fully zoomed out.
+* Loop closure (default **off**): +2.0 % CPU while idle; a correction rebuilt
+  the map to **40 % of voxels / 30 % of trajectory vertices** and blocks the
+  cloud callback for ~1–3 s on a laptop-class CPU.
+
+### 2.5 Where the Nano would show higher numbers
+
+No measured Nano value exists. By code structure, expect the largest relative
+regressions in this order:
+
+1. FAST-LIO2 per-scan time (single-threaded, `MP_EN` disabled on aarch64) →
+   fewer registered scans per second.
+2. Exporter voxel de-dup (NumPy `lexsort`/`searchsorted`/`np.insert`) and DSM
+   vector maths (both memory-bandwidth-heavy).
+3. GeoTIFF/JSON writes on an SD card (every 20 s).
+4. Driver + converter CPU (driver is C++, converter fast path is nearly free,
+   so this is smaller than the estimator cost).
+5. Thermal throttling under sustained load, which can outweigh all of the
+   above.
+6. Only if the browser runs on the Nano: WebGL rendering, which is why the
+   documented deployment keeps the browser on the laptop.
+
+---
+
+## 3. RAM and disk: is everything stored in RAM? Where are `.bag` / `.pcd` saved?
+
+### 3.1 During `.bag` playback
+
+* `rosbag play` **streams** the bag from disk; it does not load the whole file
+  into RAM. The 4.8 GB recording is read sequentially.
+* Everything downstream holds only **bounded** buffers:
+  * `ros_bridge`: at most 2 live frames (≈0.64 MB).
+  * FrameHub: the latest frame only (≈0.32 MB).
+  * `slam_web_bridge`: ROS queue 2 clouds, outbound queue **4096** messages,
+    and a voxel index capped at 4 M keys (~32 MB of keys, plus per-tile point
+    arrays).
+  * `map_hub`: capped by `LIDAR_MAP_MAX_POINTS` (default **6,000,000** points,
+    ≈96 MB of raw point bytes + Python overhead) and `LIDAR_MAP_MAX_TILES`
+    (20,000); the event log is a `deque(maxlen=512)`.
+  * `dem_service`: one batch buffer (20k points) plus the DSM grid
+    (~21k cells × several float arrays in the Gate A run ≈ 1.5 MB).
+  * Viewer JS: live buffers 300k points capacity (positions+colours ≈7 MB),
+    map buffers bounded by the "Map budget" selector (default 1 M points
+    rendered).
+* The map therefore **does** grow in RAM while mapping, up to those caps. It
+  is not the bag that is in RAM; it is the derived map/DSM state.
+* Nothing is written to disk by a replay run except the DSM exports
+  (`current.tif`, `dem_meta.json`) and logs, if the DEM worker is enabled.
+
+### 3.2 In live mode — are we continuously saving anything?
+
+**No, not by default.** This matches your observation.
+
+* The dashboard itself never records `/livox/lidar` or the SLAM output.
+* FAST-LIO2 is configured `pcd_save: pcd_save_en: false`
+  (`config/mid360_web.yaml`), so it does **not** dump per-scan PCDs.
+* The only continuous disk write in the documented live stack is the DSM
+  GeoTIFF/JSON rewrite every `--export-interval` (20 s) by `dem_service.py`.
+* A `.bag` is written **only if you launch the recorder**,
+  `recording_scripts/record_sensors.sh` (or `--lidar`). It runs one
+  `rosbag record -O <session>/lidar_data/livox_<stamp>.bag /livox/lidar
+  /livox/imu`, with **no `--split`**; rosbag writes chunk-by-chunk to disk as
+  it records, so the file itself is not held in RAM.
+* A `.pcd` is produced **on demand**:
+  * `GET /api/map/export.pcd` — serialises the in-memory `map_hub` tiles into a
+    PCD download. It is not written to disk by the server.
+  * The DSM GeoTIFF is `LIDAR_DEM_DIR/current.tif`.
+  * There is no continuous PCD accumulation in live mode.
+
+Caveat already documented in `AGENTS.md`: `/api/map/export.pcd` writes the
+`POINTS` header from `stats()` and then streams the tile snapshot, so exporting
+while mapping is still running can produce a header one or two tiles larger
+than the body. Export from a finished run (or stop SLAM first).
+
+---
+
+## 4. How are TOP / FRONT / BACK / LEFT / RIGHT / FREE views constructed?
+
+They are **camera presets over one shared scene**, not separate renderings and
+not derived from FREE VIEW. All six views draw exactly the same geometry
+buffers (`viewer.js`):
+
+* One `THREE.Points` object for the live cloud (`this.points`), one for the
+  map tiles (`this.mapGroup`) and one trajectory line.
+* Two cameras are created once:
+  * `this.camera` — `PerspectiveCamera(BASE_FOV = 72°)`, used by FRONT, BACK,
+    LEFT, RIGHT and FREE.
+  * `this.topCamera` — `OrthographicCamera`, used only by TOP.
+* `setView(mode)` (`viewer.js:395`) only switches `this.viewCamera` and moves
+  the camera:
+  * TOP: `viewCamera = topCamera`, positioned at `(0,0,120)` in live mode or
+    `(pose.x, pose.y, pose.z + 900)` in GLOBAL MAP, looking straight down; +X
+    is "up" on screen (`topCamera.up = (1,0,0)`), so +Y points left.
+  * FRONT/BACK/LEFT/RIGHT: the perspective camera is placed **at the sensor
+    origin** and `lookAt` a unit direction (`+X`, `−X`, `+Y`, `−Y`); in
+    GLOBAL MAP it is offset to the current pose and rotated by the pose
+    quaternion.
+  * FREE: the same perspective camera, but OrbitControls is enabled and can
+    move its position/target (no longer pinned to the origin).
+* Wheel zoom: the four side views narrow the **FOV** (camera does not move);
+  TOP scales `topCamera.zoom`; FREE uses OrbitControls dolly.
+* Colour modes, range rings and max-points apply to the shared buffers, so
+  switching views costs no re-upload and cannot change the point count.
+
+### 4.1 Why TOP looks less dense than FREE
+
+There are four independent reasons, none of which is frame loss:
+
+1. **Point sprite size collapses in an orthographic camera.** The cloud
+   material is `size: 0.075, sizeAttenuation: true` (`viewer.js:253-259`,
+   map material 0.11 m). Three.js r128 only applies size attenuation for a
+   **perspective** projection. In the perspective views a point within a few
+   metres covers many screen pixels (0.075 m at 2 m is several pixels at 1080p),
+   so neighbouring points visually merge. In the orthographic TOP camera the
+   sprite is `0.075 × devicePixelRatio ≈ 0.1–0.15 px`, which the GPU clamps to
+   **1 pixel**. Every point is therefore a single dot, and the sampling pattern
+   becomes visible. Zooming TOP changes the ortho extent, not the sprite size,
+   so the dots stay 1 px and spread further apart.
+2. **Default TOP framing shows only a 12 m box.** `TOP_HALF = 6`
+   (`viewer.js:28`), i.e. ±6 m on the short axis, chosen to fit the 5 m ring.
+   A Mid-360 scan reaches ~40 m, so most of the frame's points are outside the
+   default view. You must zoom out (down to 0.15×, half-height 40 m) to see the
+   whole cloud. In FREE VIEW the default camera is 24 m back and can be dollied
+   in/out freely, so it naturally shows the whole cloud.
+3. **A single scan is not a filled surface.** The Mid-360 has four laser
+   lines; the lowest beam at about −7° reaches the ground at roughly 9–13 m for
+   a 1.1–1.6 m sensor height (measured in `AGENTS.md`). Projected from above,
+   one 10 Hz frame is a set of arcs/rings plus walls, not a dense carpet. FREE
+   VIEW's perspective foreshortening and enlarged near sprites hide that.
+4. **Depth testing stacks heights.** Looking down, the image at each pixel
+   keeps the nearest (highest) point, so ground and wall points behind the roof
+   or canopy are hidden.
+
+In GLOBAL MAP, TOP additionally applies the **map budget** decimation:
+`_mapStrideFor()` decimates when the map exceeds `mapMaxPoints` (default
+1,000,000 rendered points, `viewer.js:663-665`). The live cloud does not hit its
+decimation at 20k points (default cap 120,000 → `stride = 1`), so the live TOP
+sparsity is **not** caused by the max-points control.
+
+If you want TOP to look denser without changing data: raise the point size for
+the ortho camera (or use a high perspective camera instead of ortho), or view
+the accumulated map rather than one scan. Neither is implemented today.
+
+---
+
+## 5. "Are we losing frames?" — every place a frame can be dropped
+
+| Place | Behaviour | At 20k pts / 10 Hz |
+|---|---|---|
+| Livox driver | fixed `publish_freq = 10.0`; no decimation setting | 10 frames/s |
+| `rosbag play` | real-time replay | timing source |
+| Converter subscription | ROS queue (default small); a slow consumer drops | normally 0 |
+| FAST-LIO2 input | ROS queue 2; **drops** if the estimator is slower than input | 0 on the laptop at 9.999 Hz; expected > 0 on a slower Nano |
+| Exporter (`slam_web_bridge`) | queue 4096, drop-on-full, counted in `dropped` and shown in stats | 0 in the 967 s run |
+| Exporter voxel cap | drops new voxels once `max_voxels` is reached (warn once) | cap 4 M; map reached 2.02 M |
+| Live bridge | per-topic ROS queue 1, internal queue max 2, oldest dropped | can drop under CPU starvation |
+| FrameHub → `/ws/points` | **latest frame only**; a slow browser skips frames by design | browser may skip; server ingest is unaffected |
+| Viewer `maxPoints` | stride decimation above the cap | 20k < 120k → stride 1 |
+| Viewer map budget | stride decimation above 1 M rendered map points | depends on map size |
+| DSM worker | consumes only **new voxels** the exporter sends (already de-duplicated at 0.15 m) | by design; not a frame-count path |
+
+So: **no frames are lost merely by switching to TOP**, and none are lost in
+the normal 20k-point live view. Frames *are* deliberately dropped by
+latest-only hubs so one slow client cannot stall the pipeline, and FAST-LIO2
+will drop scans if it cannot keep up — which is exactly the thing to watch on
+the Nano.
+
+---
+
+## 6. Quick answer summary
+
+| Question | Answer |
+|---|---|
+| Why is the global map slow on the Nano? | The map is slaved to FAST-LIO2's realised scan rate. On a slow/contended host FAST-LIO2 falls below 10 Hz, ROS queues drop scans, and the map grows in a decimated form. Not a map-rendering bug. **No Nano runtime measurement exists yet.** |
+| Driver frame time | ~100 ms (10 Hz `publish_freq`), same on both machines. |
+| Converter time | 0.2 ms/scan on the laptop fast path (was 44.8 ms). |
+| FAST-LIO2 frame time | ~100 ms/state on the laptop (9.999 Hz, 74–90 % of one core); ~446 ms/state (2.24 Hz) on the same laptop when contended; Nano unmeasured, expected slower. |
+| Exporter time | 17.5 ms/scan at 2 M existing voxel keys on the laptop. |
+| DSM time | 26 ms median / 65–90 ms p95 per 20k-point batch; the 2.24 s `publish_latency` is the 2 s batching delay, not compute. |
+| Is the bag loaded into RAM? | No — `rosbag play` streams it. The derived map/DSM state grows in RAM up to explicit caps. |
+| Does live mode save `.bag`/`.pcd` continuously? | No. No bag unless `record_sensors.sh` is run; no PCD unless FAST-LIO2 `pcd_save_en` is enabled (it is false) or `/api/map/export.pcd` is downloaded; only the DSM GeoTIFF is rewritten every 20 s. |
+| Why is TOP sparser than FREE? | Same buffers. Orthographic projection makes every point a 1-pixel sprite, the default TOP framing is only ±6 m, and a single 4-line scan is ring-shaped. Not frame loss. |
+| Are TOP/FRONT/... derived from FREE? | No. They are camera presets over one shared scene/geometry. |
+
+---
+
+## 7. Recommended verification on the Nano (read-only, no code change)
+
+```bash
+# 1. Is the estimator keeping up?
+rostopic hz /livox/lidar /livox/lidar_custom /Odometry /cloud_registered
+# expect ~10 Hz for the first two; if /Odometry and /cloud_registered are lower,
+# the map rate is limited by FAST-LIO2.
+
+# 2. Which process owns the CPU?
+top -H -b -n1 | head -25
+tegrastats
+
+# 3. Is the dashboard dropping or decimating?
+curl -s http://127.0.0.1:5000/api/status | python3 -m json.tool
+# cloud.fps, cloud.total_frames, slam pose age, map.points, map.tiles
+
+# 4. Is it thermal?
+cat /sys/devices/virtual/thermal/thermal_zone*/temp
+```
+
+Compare those numbers with the laptop table in §2 before changing any
+parameter. The runtime knobs that trade quality for Nano speed are documented
+in `optimization.md` §3 (`point_filter_num` 3→5, `max_iteration` 3→2,
+`det_range` 100→60, `cube_side_length` 1000→200).
+
+---
+
 

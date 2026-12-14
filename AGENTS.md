@@ -3327,3 +3327,236 @@ Related hardening:
 * Any Nano configuration, workspace, launch or deployment-script change.
 * Assumption to re-validate there: `/proc` scanning cost, 2 s process cache
   TTL, `deque(maxlen=512)` sizing and the DSM flush rate on 4 ARM cores.
+
+---
+
+# 2026-12-14 — Nano (Jetson) measured: FAST-LIO2 7.7–8.5 Hz, TOP-vs-FREE, record budget
+
+First **runtime** measurement on the Jetson Nano. Until today every Nano claim in
+this file was structural/estimated (`nano_deployment_report.md` says *"No parity
+measurement of throughput, map or DSM on aarch64 ... nothing has been executed
+yet"*). These numbers are measured, on the Nano, on the same bag the laptop
+Gate A runs used.
+
+## The machine (measured, `ssh nvidia@192.168.1.103`)
+
+| item | value |
+| --- | --- |
+| host | `tegra-ubuntu`, aarch64, Ubuntu 18.04.6, ROS Melodic |
+| CPU | `nproc == 2`, `/sys/devices/system/cpu/online == 0-1` — **cpu2/cpu3 are offline** even though the kernel cmdline has `maxcpus=4` |
+| RAM | 3,955 MB total, ~2,365 MB available, swap in use (`kswapd0` active during runs) |
+| disk | 59 GB total, 43 GB used, **13 GB free (77 %)** on the SD card |
+| governor / idle clock | `schedutil`, 921.6 MHz idle; `/usr/bin/jetson_clocks` exists (not used) |
+| thermals | 19–50 °C, no throttling seen |
+| repo | `~/sayooj/LiDARdashboard` @ `4b4df74` — **contains the 2026-12-10 Flask fixes** (`frame_hub.wait_for_frame` unconditional wait, `map_hub` bound `deque`) |
+| SLAM workspace | `~/mx_ws`, `livox_ros_driver2`; selected automatically, `LOOP_CLOSURE=off` |
+| bag (both runs) | `~/sayooj/sensor_recording/2026-12-08/recording_204159/lidar_data/livox_20261208_204159.bag` — 967.5 s, 4.8 GB, `/livox/lidar` 10 Hz, `/livox/imu` 201.7 Hz |
+
+`~/venvs/mx` was **not** activated and `OPENBLAS_CORETYPE=ARMV8` was exported by
+the scripts; no `SIGILL`.
+
+## How it was measured
+
+`tools/nano_bench_slam.sh` and `tools/nano_bench_full.sh` (new, read-only,
+`bash -n` clean). Both are copied to the Nano and run detached
+(`nohup setsid ... > /tmp/nano_bench/*.log &`) with results appended to
+`/tmp/nano_bench/result.txt` / `full_result.txt` after every step, because the
+Nano's Wi-Fi/SD path drops under sustained load — it disappeared twice during
+these measurements (it never rebooted; uptime kept climbing).
+
+* **A — SLAM half only**: roscore + `rosbag play` + converter + FAST-LIO2 +
+  exporter. No Flask, no DSM, no browser. This is the estimator ceiling.
+* **B — full stack**: `NO_TUNNEL=1 SLAM_BACKEND=fastlio2 ./scripts/start_all.sh
+  <bag>` exactly as a user runs it (Flask + live bridge + SLAM + DSM), sampling
+  `/api/status` every 10 s for 90 s.
+
+## A. SLAM half — the estimator is the wall
+
+| signal | Nano | laptop (same bag) |
+| --- | ---: | ---: |
+| `/livox/lidar` (input) | **9.994 Hz** | 10.0 Hz |
+| `/livox/lidar_custom` (converter out) | **9.987 Hz** | 10.0 Hz |
+| `/Odometry` | **7.743 Hz** | 9.999 Hz |
+| `/cloud_registered` | **7.932 Hz** | ~10 Hz |
+| `mat_pre.txt` state rate (55 s window) | **8.51 Hz** | 9.999 Hz |
+
+So on the Nano FAST-LIO2 registers **7.7–8.5 scans/s of the 10 delivered**, i.e.
+**15–23 % of scans are skipped**, and the map/trajectory advance 8.5×/s at best
+instead of 10×/s. `/livox/lidar_custom` is at 9.99 Hz, so the converter is **not**
+the bottleneck on this bag; ROS's queue-2 subscriber drops what the mapper cannot
+take. The launch also logs `No point, skip this scan!`.
+
+CPU during measurement (one core = 100 %; `top -b`):
+
+| process | % of one core |
+| --- | ---: |
+| `fastlio_mapping` | **84.2** |
+| `rostopic hz` (measurement overhead, not the pipeline) | 52.4 |
+| `python2` (converter) | 16.7 |
+| `python2` (exporter) | 9.6 |
+| `rosbag play` | 8.0 |
+| `kswapd0` (swap) | 3.2 |
+| `mmcqd/1` (SD I/O) | 1.6 |
+
+**Caveat that travels with this table:** four `rostopic hz -w 200` runs added a
+full extra half-core of load to a 2-core box. The full-stack run below, which
+does not use `rostopic`, is the honest user number and it lands in the same band.
+
+## B. Full stack (the user path) — same conclusion, live view unaffected
+
+90 s of the same bag, `/api/status` sampled every 10 s:
+
+| t | live cloud | SLAM | map | DSM |
+| --- | --- | --- | --- | --- |
+| +10 s | 0 fps (booting) | offline | — | — |
+| +20 s | **9.96 fps / 20,064 pts** | offline | — | — |
+| +30 s | 10.06 fps / 20,160 pts | mapping, connected | 34,258 pts / 31 tiles | 1,161 cells / 3 batches |
+| +60 s | 10.09 fps / 19,968 pts | mapping, connected | 64,907 pts / 35 tiles | 1,383 cells / 13 batches |
+| +90 s | 9.93 fps / 19,968 pts | mapping, connected | **116,812 pts / 44 tiles** | **2,391 cells / 22 batches** |
+
+* live cloud stays **9.88–10.09 fps at ~20k points** — the live view is fed by
+  `ros_bridge` directly from `/livox/lidar`, so it does **not** depend on
+  FAST-LIO2. This is why the dashboard "looks live" while the map is slower.
+* `slam.status: mapping`, `connected: true` throughout; **`err: None`** for DSM,
+  `dropped=0`, exporter `queue` 0–17 (bounded, never full).
+* exporter stats line: `voxels=34,258 → 103,250`, `trajectory=6 → 110` over 70 s.
+* `/api/status` reports `map.trajectory_points` (not `map.trajectory`); the
+  `traj=0` column in the raw `full_result.txt` is a **bug in the bench script's
+  key name**, not a missing trajectory.
+
+CPU in the full stack (`top -b`, second sample):
+
+| process | % of one core |
+| --- | ---: |
+| `fastlio_mapping` | **76.5** |
+| `python2` converter | 13.6 |
+| `python2` `lidar_web_bridge` | 13.3 |
+| `python3` Flask | 12.4 |
+| `rosbag play` | 10.2 |
+| `python2` exporter | 8.7 |
+| `python3` `dem_service` | 5.6 |
+| `nxserver.bin` (NoMachine, unrelated) | 5.6 |
+| `kswapd0` | 2.5 |
+| `mmcqd/1` | 1.5 |
+
+`fastlio_mapping` alone is ~77–84 % of one of the two available cores; everything
+else fits in the remainder. The laptop runs the identical stack with
+`fastlio_mapping` at ~74–90 % of one core **of four**, i.e. the per-frame cost is
+similar and the Nano simply has half the cores (and two of them offline).
+
+### Why the Nano is slower, in order of measured size
+
+1. **FAST-LIO2 per-frame cost** — ~129 ms/frame at 7.74 Hz vs the 100 ms budget.
+   The front end is compiled with `MP_EN` only on x86
+   (`slam_ws/src/FAST_LIO/CMakeLists.txt`), so preprocessing is single-threaded
+   on ARM.
+2. **Only 2 of 4 A57 cores are online** — halving the available parallelism is
+   the single largest machine-level cause; `cpu2`/`cpu3` are `online=0`.
+3. **Everything else shares those 2 cores**: converter 13.6 %, bridge 13.3 %,
+   Flask 12.4 %, exporter 8.7 %, DSM 5.6 %.
+4. **Swap / SD I/O** (`kswapd0` 2.5–3.2 %, `mmcqd/1` 1.5 %): 3.9 GB RAM is
+   enough only because the map is bounded; the 4.8 GB bag is read from the SD
+   card at ~5.28 MB/s.
+5. **No thermal throttling** was observed.
+6. The converter is **not** a bottleneck here (9.987 Hz out, 13.6 % CPU) because
+   it uses the pre-serialized CustomMsg path.
+
+Latency, therefore: live cloud ≈ frame interval (~0.1 s) + one TCP hop; map pose
+≈ 1/7.7 s ≈ 0.13 s behind reality; DSM ≈ DSM flush (`DSM_FLUSH_S=2`) + publish,
+i.e. seconds. The map is decimated in *count*, not delayed by seconds.
+
+## C. TOP view vs FREE view density — root cause found in the code
+
+Not a data problem. Both views render the same buffers; the difference is pure
+point rasterisation.
+
+* live cloud uses `THREE.PointsMaterial({size: 0.075, sizeAttenuation: true})`
+  (`webapp/static/js/viewer.js:253-259`); the global map uses `size: 0.11`
+  (`viewer.js:274-276`).
+* in the vendored three.js r128 the attenuation term is applied **only for
+  perspective cameras**: `if (isPerspective) gl_PointSize *= (scale /
+  -mvPosition.z);`. The TOP view uses `OrthographicCamera` (`topCamera`), so the
+  branch is skipped, `gl_PointSize` stays at the material's `0.075` **pixels**,
+  and the GPU clamps it to the 1-pixel minimum.
+* FREE / FRONT / BACK / LEFT / RIGHT use the perspective camera, where 0.075 m at
+  5–20 m distance becomes several pixels.
+* Additionally TOP maps 12 m (±6 m, `TOP_HALF = 6`, `viewer.js:28`) onto the full
+  canvas (~50 px/m), so 20k points land on ~1 px each and look sparse, while
+  FREE puts the same points into a smaller angular patch as multi-pixel blobs.
+* `TOP_HALF = 6` framing is **live-only**: in GLOBAL MAP, `setView('top')` calls
+  `_fitTopToMap()` (`viewer.js:405`, `923`) which sets
+  `zoom = TOP_HALF / max(radius*1.1, TOP_HALF)`. Earlier notes that imply the
+  5 m ring framing always applies to the map are wrong.
+
+Fix options, cheapest first (none implemented):
+
+1. **Camera-aware point size** — when `mode === 'top'`, set
+   `material.size = 1.6–2.0; material.sizeAttenuation = false` for both the live
+   and the map material, and restore on leaving TOP. One-line behaviour change,
+   no shader work, immediately makes TOP look as dense as FREE.
+2. **Expose a point-size slider** (also fixes zoomed-out TOP on the map).
+3. **`onBeforeCompile` patch** that applies a minimum pixel size for orthographic
+   cameras (keeps world-size points in perspective and still guarantees ≥1.5 px
+   in TOP).
+4. Increase the rendered budget in TOP only (browser-side `mapMaxPoints` is
+   1,000,000, `viewer.js:58`; `_mapStrideFor()` at `viewer.js:663` halves density
+   once the map exceeds it).
+
+Note that the map's density is separately bounded by `MAP_MAX_TILES = 1600` and
+the exporter's 4,000,000-voxel cap; on the Nano the map reached 116,812 points /
+44 tiles in 90 s, nowhere near either cap.
+
+## D. How long can a live recording run? (measured rates)
+
+From the real bag: 5,108,346,866 B / 967.5 s = **5.28 MB/s ≈ 19.0 GB/h**.
+With 13 GB free on the Nano's SD card that is **≈ 41 min** of bag before the card
+is full (stop by ~35 min to leave OS headroom; the recorder also writes a log,
+CSV and driver config). Other caps, from the measured map growth
+(116,812 points / ~90 s ≈ 1,300–1,460 voxels/s; laptop bag 2,022,203 / 967.5 s ≈
+2,090 voxels/s):
+
+| limit | cap | time at Nano rate | time at laptop rate |
+| --- | ---: | ---: | ---: |
+| SD card free space | 13 GB | **≈ 41 min** | — |
+| exporter `max_voxels` | 4,000,000 | ≈ 46 min | ≈ 32 min |
+| `map_hub` `max_points` | 6,000,000 | ≈ 68 min | ≈ 48 min |
+| browser `mapMaxPoints` | 1,000,000 | ≈ 11 min (then stride halves density) | ≈ 8 min |
+| `MAP_MAX_TILES` | 1,600 | ≈ 55 min | ≈ 2.9 h |
+| DSM grid | unbounded in RAM | RAM-bound | — |
+
+So the practical live-record budget on this Nano is **disk, not SLAM: ~35–40
+minutes per session**, and the *displayed* map starts thinning at ~10 minutes
+because of the browser-side 1 M budget. Raise the browser budget or accept the
+stride if longer sessions are wanted.
+
+## E. Bugs/notes found while measuring (not fixed)
+
+* **Shutdown-only `AttributeError` in the exporter.** `slam_web_bridge.py:256`
+  `self.sock.sendall(message)` raises `AttributeError: 'NoneType' object has no
+  attribute 'sendall'` when `_reader_loop`'s `finally` sets `self.sock = None`
+  between the sender loop's `if self.sock is None` check and the send. The
+  `except socket.error` does not catch `AttributeError`, so the **sender thread
+  dies permanently**. In these runs it only fired at teardown (`catch sig 2`,
+  after all samples were collected) so no number is affected, but a Flask
+  restart mid-session would silently stop map/trajectory updates until the
+  exporter node is restarted. Cheap fix: guard with `if self.sock is not None`
+  and catch `(socket.error, AttributeError)`.
+* `map.trajectory` does not exist in `/api/status`; the field is
+  `map.trajectory_points`. Benchmark scripts must use the latter.
+* The Nano's network dropped twice under sustained benchmark load (no reboot).
+  Benchmarks must run detached and write incrementally.
+
+## Verification
+
+* `bash -n tools/nano_bench_slam.sh tools/nano_bench_full.sh` — clean.
+* Scripts copied to the Nano and run there; `/tmp/nano_bench/result.txt` and
+  `full_result.txt` hold the raw `top`/`rostopic`/status output.
+* `/tmp/nano_bench/full.log` inspected: `[start_all] backend: fastlio2`,
+  `workspace: /home/nvidia/mx_ws (from FASTLIO_WS)`, `message package:
+  livox_ros_driver2`, `loop closure: off`; no `ERROR`, no `Traceback` except the
+  shutdown race in E.
+* All Nano processes stopped afterwards: no `fastlio_mapping`, `rosmaster`,
+  `rosbag`, `app.py` or `dem_service`; ports 5000/8765/8766/11311 free.
+* Not done here: a full 967 s Nano replay (only 120 s SLAM-half and 90 s
+  full-stack windows), drift/gravity numbers on the Nano, loop closure enabled,
+  `jetson_clocks`, or bringing `cpu2`/`cpu3` online.

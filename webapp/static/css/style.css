@@ -580,3 +580,11 @@ select:focus { outline: 1px solid rgba(53, 224, 192, 0.5); }
   .view-btn { padding: 7px 9px; }
   .dem-stats .dem-chip:nth-child(n+6) { display: none; }
 }
+
+/* ------------------------- live-only recording UI ------------------------- */
+body.live-only .live-only-hide,
+body.live-only .tab[data-tab="dem"],
+body.live-only #tab-dem,
+body.live-only .mode-toggle,
+body.live-only #map-max-wrap,
+body.live-only #map-tools { display: none !important; }

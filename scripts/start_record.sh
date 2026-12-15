@@ -8,18 +8,23 @@
 #   No sensor attached (laptop validation):
 #            ./scripts/start_record.sh --replay /path/to/livox.bag
 #
-# This is NOT the dashboard.  It deliberately starts only:
+# It starts:
 #   1. the Livox MID-360S driver (reusing one that is already publishing),
 #   2. the PointCloud2 -> CustomMsg converter + FAST-LIO2 (laserMapping), or
 #      FAST-LIO2 directly when the driver publishes the CustomMsg type that the
 #      build was compiled for (--custommsg),
 #   3. record_session.py, which writes one PCD + IMU CSV + odometry CSV per
-#      chunk (60 s by default) under ~/sayooj/sensor_recording/<date>/<time>/.
+#      chunk (60 s by default) under ~/sayooj/sensor_recording/<date>/<time>/,
+#   4. the stripped-down web UI (live point-cloud view only): Flask, the ROS
+#      live bridge and the Cloudflare tunnel.  The printed links are the local
+#      URL, the same-LAN URL and the Cloudflare public URL.
 #
-# It does NOT start Flask, the WebSocket/live bridge, the DSM worker, the map
-# exporter, RViz, the Cloudflare tunnel or the built-in ICP backend.  The
-# backend is pinned to FAST-LIO2 and the actual running binary is verified
-# before the recorder is allowed to open a single file.
+# The web UI has LIVE VIEW only (front/back/left/right/top/free, colour and
+# max-points controls).  The GLOBAL MAP and DSM are disabled: no map exporter,
+# no map ingest (port 8766) and no DSM worker are started.  Use --no-web (or
+# RECORD_NO_WEB=1) to record without the web UI.  RViz and the built-in ICP
+# backend are not started.  The backend is pinned to FAST-LIO2 and the actual
+# running binary is verified before the recorder is allowed to open a file.
 #
 # Run it as your normal user.  Only the sensor network setup inside
 # start_live.sh needs sudo, and it uses `sudo -n` for that.  A root run is
@@ -64,6 +69,7 @@
 #                             publishing livox_ros_driver2/CustomMsg
 #   --min-free-gb <g>         stop recording below this free space (default 1)
 #   --session-root <dir>      default ~/sayooj/sensor_recording
+#   --no-web                  do not start the web UI / live bridge / tunnel
 #   --replay <bag>            VALIDATION ONLY: feed /livox/lidar and /livox/imu
 #                             from a bag instead of the physical sensor, so the
 #                             whole recording path can be tested without
@@ -89,6 +95,11 @@
 #   RECORD_STOP_TIMEOUT     seconds to wait for the recorder to finalize (30)
 #   RECORD_DRIVER_TIMEOUT   seconds to wait for the first LiDAR frame (90)
 #   SLAM_LIDAR_TIMEOUT      seconds to wait for /laserMapping (120)
+#   RECORD_NO_WEB          1 = same as --no-web
+#   LIDAR_WEB_PORT          web UI port (default 5000)
+#   LIDAR_WEB_HOST          web bind address (default 0.0.0.0 = local + LAN)
+#   LIDAR_INGEST_PORT       ROS live bridge ingest port (default 8765)
+#   NO_TUNNEL               1 = do not start the Cloudflare Quick Tunnel
 #
 # Exit status: 0 when the recorder finalized cleanly (end of --replay, or a
 # clean internal stop), 130 after Ctrl+C (SIGINT), 143 after SIGTERM, 1 on any
@@ -117,6 +128,10 @@ QUEUE_CLOUD="${RECORD_QUEUE_CLOUD:-}"
 REORDER_SECONDS="${RECORD_REORDER_SECONDS:-5.0}"
 INPUT_FORMAT="${RECORD_INPUT_FORMAT:-auto}"
 MIN_FREE_GB="${RECORD_MIN_FREE_GB:-1.0}"
+NO_WEB="${RECORD_NO_WEB:-0}"
+WEB_PORT="${LIDAR_WEB_PORT:-5000}"
+WEB_HOST="${LIDAR_WEB_HOST:-0.0.0.0}"
+INGEST_PORT="${LIDAR_INGEST_PORT:-8765}"
 SESSION_ROOT="${RECORD_ROOT:-$HOME/sayooj/sensor_recording}"
 RECORDER="$HERE/slam_ws/src/lidar_slam_bridge/scripts/record_session.py"
 LAUNCH_FILE="mid360_record.launch"
@@ -158,6 +173,7 @@ while [ $# -gt 0 ]; do
     --min-free-gb=*) MIN_FREE_GB="${1#*=}" ;;
     --session-root) need_value "$@"; SESSION_ROOT="$2"; shift ;;
     --session-root=*) SESSION_ROOT="${1#*=}" ;;
+    --no-web) NO_WEB=1 ;;
     --replay) need_value "$@"; REPLAY_BAG="$2"; shift ;;
     --replay=*) REPLAY_BAG="${1#*=}" ;;
     -h|--help) usage; exit 0 ;;
@@ -237,6 +253,16 @@ case "$MIN_FREE_GB" in
 esac
 case "${RECORD_REPLAY_SECONDS:-0}" in
   ''|*[!0-9]*) echo "start_record: RECORD_REPLAY_SECONDS must be an integer" >&2; exit 2 ;;
+esac
+for _p in "$WEB_PORT" "$INGEST_PORT"; do
+  case "$_p" in
+    ''|*[!0-9]*) echo "start_record: web/ingest port must be an integer" >&2; exit 2 ;;
+  esac
+done
+unset _p
+case "$NO_WEB" in
+  0|1) ;;
+  *) echo "start_record: RECORD_NO_WEB must be 0 or 1" >&2; exit 2 ;;
 esac
 if awk -v v="$CHUNK_SECONDS" 'BEGIN{exit !(v>0)}'; then :; else
   echo "start_record: --chunk-seconds must be > 0" >&2; exit 2
@@ -332,7 +358,7 @@ fi
 
 # shellcheck source=scripts/fastlio2_ws.sh
 source "$HERE/scripts/fastlio2_ws.sh"
-export ROS_PACKAGE_PATH="$HERE/slam_ws/src:${ROS_PACKAGE_PATH:-}"
+export ROS_PACKAGE_PATH="$HERE/slam_ws/src:$HERE/ros_pkg:${ROS_PACKAGE_PATH:-}"
 
 for tool in roslaunch roscore rosnode rostopic python2; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -500,6 +526,38 @@ if [ -z "$REPLAY_BAG" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Web UI preflight (live view only): Python 3 deps and free ports.  Runs
+# before the session directory is created, so a refusal leaves nothing behind.
+# ---------------------------------------------------------------------------
+WEB_PY3=""
+port_in_use() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") >/dev/null 2>&1
+}
+if [ "$NO_WEB" != "1" ]; then
+  WEB_PY3="$(lidar_python3 2>/dev/null || true)"
+  if [ -z "$WEB_PY3" ]; then
+    echo "start_record: no Python 3 interpreter found for the web UI;" >&2
+    echo "start_record: set LIDAR_PYTHON3=<python3 with Flask> or use --no-web." >&2
+    exit 2
+  fi
+  if ! "$WEB_PY3" -c 'import flask, flask_sock' >/dev/null 2>&1; then
+    echo "start_record: $WEB_PY3 cannot import flask / flask_sock (needed for the web UI)." >&2
+    echo "start_record: activate the venv, set LIDAR_PYTHON3, or use --no-web." >&2
+    exit 2
+  fi
+  if port_in_use "$WEB_PORT"; then
+    echo "start_record: port $WEB_PORT (web UI) is already in use; stop that process," >&2
+    echo "start_record: use LIDAR_WEB_PORT=<other port>, or use --no-web." >&2
+    exit 2
+  fi
+  if port_in_use "$INGEST_PORT"; then
+    echo "start_record: port $INGEST_PORT (live bridge ingest) is already in use;" >&2
+    echo "start_record: stop that process, use LIDAR_INGEST_PORT=<other port>, or --no-web." >&2
+    exit 2
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # Session directory: never reuse, never overwrite.  Local host time is the
 # name.  A collision within the same second gets a numeric suffix.
 # ---------------------------------------------------------------------------
@@ -664,6 +722,10 @@ LIVE_PID=""
 ROSLAUNCH_PID=""
 REC_PID=""
 BAG_PID=""
+WEB_PID=""
+WEB_WATCH_PID=""
+BRIDGE_PID=""
+WEB_API="http://127.0.0.1:${WEB_PORT}"
 SHUTTING_DOWN=0
 RECORD_FAILED=0
 
@@ -829,6 +891,110 @@ PY
   log "files are mode 777 (dirs) / 666 (files); owner $(stat -c '%U' "$SESSION" 2>/dev/null || echo unknown)"
 }
 
+# ---------------------------------------------------------------------------
+# Web UI (live view only): Flask + Cloudflare tunnel, then the ROS live bridge
+# ---------------------------------------------------------------------------
+web_tunnel_info() {
+  "$WEB_PY3" - "$WEB_API/api/status" <<'PY' 2>/dev/null
+import json, sys
+try:
+    from urllib.request import urlopen
+    data = json.load(urlopen(sys.argv[1], timeout=1.5))
+except Exception:
+    sys.exit(0)
+t = data.get("tunnel") or {}
+url = t.get("url")
+if url:
+    print("url=" + url)
+elif t.get("installed") is False:
+    print("state=unavailable")
+else:
+    print("state=%s" % (t.get("state") or "starting"))
+PY
+}
+
+watch_tunnel_url() {
+  local i info
+  for i in $(seq 1 120); do
+    info="$(web_tunnel_info || true)"
+    case "$info" in
+      url=*)
+        log "web UI (Cloudflare): ${info#url=}"
+        return 0
+        ;;
+      state=unavailable)
+        log "web UI (Cloudflare): unavailable (cloudflared not installed)"
+        return 0
+        ;;
+      state=error)
+        log "web UI (Cloudflare): error (see $SESSION/web.log)"
+        return 0
+        ;;
+    esac
+    sleep 1
+  done
+  log "web UI (Cloudflare): still starting (see $SESSION/web.log)"
+}
+
+start_web_ui() {
+  [ "$NO_WEB" = "1" ] && return 0
+  local args=(--live-only --host "$WEB_HOST" --port "$WEB_PORT"
+              --ingest-port "$INGEST_PORT")
+  if [ "${NO_TUNNEL:-0}" = "1" ]; then
+    args+=(--no-tunnel)
+  fi
+  log "web UI: starting Flask live view on port ${WEB_PORT} (log: $SESSION/web.log)"
+  LIDAR_TUNNEL_LOG="$SESSION/tunnel.log" "$WEB_PY3" webapp/app.py "${args[@]}" \
+    >>"$SESSION/web.log" 2>&1 &
+  WEB_PID=$!
+  disown "$WEB_PID" 2>/dev/null || true
+  local ready=0 i
+  for i in $(seq 1 40); do
+    if curl -s --max-time 1 "$WEB_API/api/status" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    if ! kill -0 "$WEB_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "$ready" != "1" ]; then
+    tail -n 20 "$SESSION/web.log" 2>/dev/null | sed 's/^/[record]   /' >&2 || true
+    die "the web UI did not start on $WEB_API; see $SESSION/web.log"
+  fi
+  log "web UI (local): http://127.0.0.1:${WEB_PORT}/"
+  if [ "$WEB_HOST" = "0.0.0.0" ]; then
+    local lan_ip
+    lan_ip="$("$WEB_PY3" - <<'PY' 2>/dev/null
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.connect(("8.8.8.8", 80))
+    print(s.getsockname()[0])
+except Exception:
+    pass
+finally:
+    s.close()
+PY
+)"
+    [ -n "$lan_ip" ] || lan_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+    if [ -n "$lan_ip" ]; then
+      log "web UI (same LAN): http://${lan_ip}:${WEB_PORT}/"
+    fi
+  else
+    log "web UI: bound to ${WEB_HOST}:${WEB_PORT} (loopback only)"
+  fi
+  if [ "${NO_TUNNEL:-0}" = "1" ]; then
+    log "web UI (Cloudflare): disabled (NO_TUNNEL=1)"
+  else
+    log "web UI (Cloudflare): starting; the public URL will be printed when ready"
+    watch_tunnel_url &
+    WEB_WATCH_PID=$!
+    disown "$WEB_WATCH_PID" 2>/dev/null || true
+  fi
+}
+
 shutdown_all() {
   local signal_name="$1" exit_code="${2:-0}"
   [ "$SHUTTING_DOWN" = "1" ] && return 0
@@ -879,17 +1045,28 @@ shutdown_all() {
     fi
   fi
 
-  # 3. FAST-LIO2 + converter, then the driver and any roscore we started.
+  # 3. Web UI, live bridge and tunnel watcher.
+  for pid in "$WEB_WATCH_PID" "$BRIDGE_PID" "$WEB_PID"; do
+    [ -n "$pid" ] || continue
+    kill -0 "$pid" 2>/dev/null || continue
+    kill_tree "$pid" TERM
+  done
+
+  # 4. FAST-LIO2 + converter, then the driver and any roscore we started.
   for pid in "$ROSLAUNCH_PID" "$LIVE_PID" "$ROSCORE_PID"; do
     [ -n "$pid" ] || continue
     kill -0 "$pid" 2>/dev/null || continue
     kill_tree "$pid" TERM
   done
   sleep 1
-  for pid in "$ROSLAUNCH_PID" "$LIVE_PID" "$ROSCORE_PID"; do
+  for pid in "$WEB_WATCH_PID" "$BRIDGE_PID" "$WEB_PID" "$ROSLAUNCH_PID" "$LIVE_PID" "$ROSCORE_PID"; do
     [ -n "$pid" ] || continue
     kill -0 "$pid" 2>/dev/null || continue
     kill_tree "$pid" KILL
+  done
+  for pid in "$WEB_WATCH_PID" "$BRIDGE_PID" "$WEB_PID"; do
+    [ -n "$pid" ] || continue
+    wait "$pid" 2>/dev/null || true
   done
 
   summary
@@ -930,6 +1107,12 @@ else
   [ "$_ready" = "1" ] || die "roscore did not come up; see $SESSION/roscore.log"
   unset _ready
 fi
+
+# ---------------------------------------------------------------------------
+# Web UI (live view only): start before the sensor stack so the links are
+# visible while the driver/LiDAR come up.  No map exporter or DSM is started.
+# ---------------------------------------------------------------------------
+start_web_ui
 
 # ---------------------------------------------------------------------------
 # 1. Input source: the Livox driver (live), or a bag (validation only)
@@ -1057,14 +1240,44 @@ export RECORD_INPUT_FORMAT
 export RECORD_LAUNCH_ARGS="input_topic=$LIDAR_TOPIC imu_topic=$IMU_TOPIC custom_topic=$CUSTOM_TOPIC custom_msg_pkg=$FASTLIO_MSG_PKG use_converter=$([ "$USE_CONVERTER" = "1" ] && echo true || echo false) slam_lidar_topic=$SLAM_LIDAR_TOPIC lidar_queue_size=$LIDAR_QUEUE_SIZE imu_queue_size=$IMU_QUEUE_SIZE lidar_buffer_size=$LIDAR_BUFFER_SIZE"
 
 # ---------------------------------------------------------------------------
-# 2. FAST-LIO2 (converter + laserMapping only; no exporter, no web stack)
+# Live point-cloud bridge for the web UI.  It forwards the raw PointCloud2
+# topic to the Flask backend (tcp 127.0.0.1:$INGEST_PORT).  It is read-only
+# and independent of FAST-LIO2.  --custommsg input is CustomMsg, not
+# PointCloud2, so the bridge cannot read it.
+# ---------------------------------------------------------------------------
+if [ "$NO_WEB" != "1" ]; then
+  if [ "$INPUT_TYPE" = "sensor_msgs/PointCloud2" ]; then
+    log "web live bridge: forwarding $LIDAR_TOPIC to tcp://127.0.0.1:$INGEST_PORT"
+    rosrun lidar_web_bridge ros_bridge.py \
+      _topic:="$LIDAR_TOPIC" \
+      _imu_topic:="$IMU_TOPIC" \
+      _server_port:="$INGEST_PORT" \
+      _point_stride:="${POINT_STRIDE:-1}" \
+      >>"$SESSION/bridge.log" 2>&1 &
+    BRIDGE_PID=$!
+    disown "$BRIDGE_PID" 2>/dev/null || true
+    sleep 1
+    if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+      tail -n 20 "$SESSION/bridge.log" 2>/dev/null | sed 's/^/[record]   /' >&2 || true
+      die "the web live bridge did not start (see $SESSION/bridge.log)"
+    fi
+  else
+    log "WARNING: $LIDAR_TOPIC publishes $INPUT_TYPE, not sensor_msgs/PointCloud2;"
+    log "WARNING: the web live view cannot read CustomMsg input. Use the default"
+    log "WARNING: PointCloud2 driver (LIVOX_XFER_FORMAT=0) for the live web view."
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 2. FAST-LIO2 (converter + laserMapping only; no exporter)
 # ---------------------------------------------------------------------------
 log "FAST-LIO2: launching $LAUNCH_FILE"
 # shellcheck disable=SC1090
 source "$FASTLIO_WS_RESOLVED/devel/setup.bash"
 # A catkin setup.bash rebuilds ROS_PACKAGE_PATH from its own workspace, so put
-# this checkout back: the launch file and converter always come from here.
-export ROS_PACKAGE_PATH="$HERE/slam_ws/src:${ROS_PACKAGE_PATH:-}"
+# this checkout back: the launch file, converter and bridge package always
+# come from here. Let the bridge process keep running with its environment.
+export ROS_PACKAGE_PATH="$HERE/slam_ws/src:$HERE/ros_pkg:${ROS_PACKAGE_PATH:-}"
 
 roslaunch lidar_slam_bridge "$LAUNCH_FILE" \
   input_topic:="$LIDAR_TOPIC" \
@@ -1192,7 +1405,8 @@ fi
 # only appears when data is really being written to disk.
 _first_chunk=0
 for _i in $(seq 1 60); do
-  if ls "$SESSION"/chunk_*.pcd.tmp "$SESSION"/chunk_*.pcd >/dev/null 2>&1; then
+  if compgen -G "$SESSION/chunk_*.pcd.tmp" >/dev/null 2>&1 \
+     || compgen -G "$SESSION/chunk_*.pcd" >/dev/null 2>&1; then
     _first_chunk=1
     break
   fi

@@ -53,6 +53,7 @@ dem_hub = dem_hub_module.DemHub(
 ingest = None
 map_ingest = None
 tunnel = None
+LIVE_ONLY = False
 
 
 def _local_request():
@@ -107,7 +108,7 @@ def no_store_api(response):
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", live_only=LIVE_ONLY)
 
 
 @app.route("/api/status")
@@ -402,7 +403,7 @@ def print_banner(port, host, tunnel_manager):
 
 
 def main():
-    global ingest, map_ingest, tunnel
+    global ingest, map_ingest, tunnel, LIVE_ONLY
     parser = argparse.ArgumentParser(description="LiDAR web dashboard")
     parser.add_argument("--host", default=os.environ.get("LIDAR_WEB_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("LIDAR_WEB_PORT", "5000")))
@@ -413,13 +414,17 @@ def main():
                         default=int(os.environ.get("LIDAR_MAP_PORT", "8766")))
     parser.add_argument("--no-tunnel", action="store_true",
                         help="do not start Cloudflare Quick Tunnel")
+    parser.add_argument("--live-only", action="store_true",
+                        help="serve only the live point-cloud view; no global map or DSM")
     args = parser.parse_args()
+    LIVE_ONLY = bool(args.live_only)
 
     ingest = FrameIngestServer(hub, args.ingest_host, args.ingest_port)
     ingest.start()
-    map_ingest = MapIngestServer(map_hub, args.ingest_host, args.map_port,
-                                 on_new_session=lambda _meta: dem_hub.reset())
-    map_ingest.start()
+    if not LIVE_ONLY:
+        map_ingest = MapIngestServer(map_hub, args.ingest_host, args.map_port,
+                                     on_new_session=lambda _meta: dem_hub.reset())
+        map_ingest.start()
 
     tunnel = CloudflareTunnel(port=args.port, disabled=args.no_tunnel,
                               on_ready=lambda _status: print_banner(args.port, args.host, tunnel))
@@ -434,9 +439,13 @@ def main():
         print("[lidar-web] dashboard:  bound to %s:%d" % (args.host, args.port))
     print("[lidar-web] live ingest: tcp://%s:%d (ROS bridge)" %
           (args.ingest_host, args.ingest_port))
-    print("[lidar-web] map ingest:  tcp://%s:%d (SLAM exporter, loopback only)" %
-          (args.ingest_host, args.map_port))
-    print("[lidar-web] websocket:  /ws/points, /ws/map, /ws/dem")
+    if LIVE_ONLY:
+        print("[lidar-web] mode:       live view only (global map and DSM disabled)")
+        print("[lidar-web] websocket:  /ws/points")
+    else:
+        print("[lidar-web] map ingest:  tcp://%s:%d (SLAM exporter, loopback only)" %
+              (args.ingest_host, args.map_port))
+        print("[lidar-web] websocket:  /ws/points, /ws/map, /ws/dem")
     print_banner(args.port, args.host, tunnel)
     try:
         app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)

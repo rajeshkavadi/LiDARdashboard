@@ -13,6 +13,9 @@
 
   var $ = function (id) { return document.getElementById(id); };
 
+  var LIVE_ONLY = !!(document.body &&
+    document.body.getAttribute('data-live-only') === '1');
+
   var state = {
     tab: 'dashboard',
     ws: null,
@@ -130,6 +133,7 @@
   /* -------------------------------- tabs -------------------------------- */
 
   function switchTab(name) {
+    if (LIVE_ONLY && name === 'dem') return;
     state.tab = name;
     var tabs = document.querySelectorAll('.tab');
     for (var i = 0; i < tabs.length; i++) {
@@ -140,11 +144,11 @@
       panels[j].classList.toggle('active', panels[j].id === 'tab-' + name);
     }
     if (viewer) viewer.setActive(name === 'view');
-    if (demViewer) demViewer.setActive(name === 'dem');
+    if (demViewer && !LIVE_ONLY) demViewer.setActive(name === 'dem');
     if (name === 'view') {
       requestAnimationFrame(function () { viewer.resize(); });
     }
-    if (name === 'dem') {
+    if (name === 'dem' && !LIVE_ONLY) {
       requestAnimationFrame(function () { demViewer.resize(); });
     }
   }
@@ -220,6 +224,7 @@
   }
 
   function scheduleReconnectFor(kind) {
+    if (LIVE_ONLY) return;
     var timer = kind + 'ReconnectTimer';
     var attempts = kind + 'Attempts';
     if (state[timer]) return;
@@ -233,6 +238,7 @@
   }
 
   function connectMapWs() {
+    if (LIVE_ONLY) return;
     if (state.mapWs && (state.mapWs.readyState === WebSocket.OPEN ||
         state.mapWs.readyState === WebSocket.CONNECTING)) return;
     var ws;
@@ -264,6 +270,7 @@
   }
 
   function connectDemWs() {
+    if (LIVE_ONLY) return;
     if (state.demWs && (state.demWs.readyState === WebSocket.OPEN ||
         state.demWs.readyState === WebSocket.CONNECTING)) return;
     var ws;
@@ -412,33 +419,33 @@
       slamDot.classList.toggle('is-off', !slam.connected);
     }
 
-    // --- global map ---
-    setBadge($('badge-map'), map.points ? 'ACCUMULATING' : 'EMPTY',
-      map.points ? 'ok' : 'warn');
-    $('metric-map').innerHTML = fmtInt(map.points) + ' <small>pts</small>';
-    $('kv-map-tiles').textContent = fmtInt(map.tiles);
-    $('kv-map-traj-pts').textContent = fmtInt(map.trajectory_points);
-    $('kv-map-dropped').textContent = fmtInt(map.dropped_points);
-    $('kv-map-cap').textContent = fmtInt(map.max_points) + ' pts';
+    // --- global map / DSM (hidden in live-only recording mode) ---
+    if (!LIVE_ONLY) {
+      setBadge($('badge-map'), map.points ? 'ACCUMULATING' : 'EMPTY',
+        map.points ? 'ok' : 'warn');
+      $('metric-map').innerHTML = fmtInt(map.points) + ' <small>pts</small>';
+      $('kv-map-tiles').textContent = fmtInt(map.tiles);
+      $('kv-map-traj-pts').textContent = fmtInt(map.trajectory_points);
+      $('kv-map-dropped').textContent = fmtInt(map.dropped_points);
+      $('kv-map-cap').textContent = fmtInt(map.max_points) + ' pts';
 
-    // --- DSM ---
-    var demStatus = (dem.status || 'idle').toLowerCase();
-    var demLive = demStatus === 'processing' || demStatus === 'idle';
-    setBadge($('badge-dem'), dem.has_grid ? demStatus.toUpperCase() : 'NO DATA',
-      dem.has_grid ? (demStatus === 'error' ? 'bad' : 'ok') : 'warn');
-    setMetric($('metric-dem'), dem.has_grid ? demStatus : 'Idle',
-      demStatus === 'error' ? 'bad' : (dem.has_grid ? 'ok' : 'warn'));
-    $('kv-dem-res').textContent = dem.resolution ? dem.resolution.toFixed(2) + ' m' : '—';
-    $('kv-dem-ground').textContent = fmtInt(dem.dsm_cells);
-    $('kv-dem-tiles').textContent = fmtInt(dem.batches);
-    $('kv-dem-range').textContent =
-      (dem.min_elevation !== null && dem.min_elevation !== undefined &&
-       dem.max_elevation !== null && dem.max_elevation !== undefined) ?
-        dem.min_elevation.toFixed(2) + ' … ' + dem.max_elevation.toFixed(2) + ' m' : '—';
-    $('kv-dem-mode').textContent = dem.coordinate_mode || 'LOCALIZED';
+      var demStatus = (dem.status || 'idle').toLowerCase();
+      setBadge($('badge-dem'), dem.has_grid ? demStatus.toUpperCase() : 'NO DATA',
+        dem.has_grid ? (demStatus === 'error' ? 'bad' : 'ok') : 'warn');
+      setMetric($('metric-dem'), dem.has_grid ? demStatus : 'Idle',
+        demStatus === 'error' ? 'bad' : (dem.has_grid ? 'ok' : 'warn'));
+      $('kv-dem-res').textContent = dem.resolution ? dem.resolution.toFixed(2) + ' m' : '—';
+      $('kv-dem-ground').textContent = fmtInt(dem.dsm_cells);
+      $('kv-dem-tiles').textContent = fmtInt(dem.batches);
+      $('kv-dem-range').textContent =
+        (dem.min_elevation !== null && dem.min_elevation !== undefined &&
+         dem.max_elevation !== null && dem.max_elevation !== undefined) ?
+          dem.min_elevation.toFixed(2) + ' … ' + dem.max_elevation.toFixed(2) + ' m' : '—';
+      $('kv-dem-mode').textContent = dem.coordinate_mode || 'LOCALIZED';
 
-    renderDemStatus(dem);
-    demViewer.setStats(dem);
+      renderDemStatus(dem);
+      demViewer.setStats(dem);
+    }
 
     // --- tunnel ---
     var tunnel = data.tunnel || {};
@@ -525,7 +532,7 @@
   /* -------------------------------- view UI ----------------------------- */
 
   function setMode(mode) {
-    state.mode = mode === 'global' ? 'global' : 'live';
+    state.mode = (mode === 'global' && !LIVE_ONLY) ? 'global' : 'live';
     viewer.setDisplayMode(state.mode);
     var buttons = document.querySelectorAll('.mode-btn');
     for (var i = 0; i < buttons.length; i++) {
@@ -567,11 +574,13 @@
       });
     }
 
-    var modes = document.querySelectorAll('.mode-btn');
-    for (var j = 0; j < modes.length; j++) {
-      modes[j].addEventListener('click', function () {
-        setMode(this.dataset.mode);
-      });
+    if (!LIVE_ONLY) {
+      var modes = document.querySelectorAll('.mode-btn');
+      for (var j = 0; j < modes.length; j++) {
+        modes[j].addEventListener('click', function () {
+          setMode(this.dataset.mode);
+        });
+      }
     }
 
     $('color-mode').addEventListener('change', function () {
@@ -729,18 +738,26 @@
       showViewerFailure(reason);
     }
 
-    try {
-      demViewer = new DemViewer($('dem-canvas'), { onStats: onDemStats });
-      demViewer.setActive(false);
-    } catch (err2) {
-      console.error('[lidar] DEM viewer failed to start:', err2);
+    if (LIVE_ONLY) {
       demViewer = {
         setActive: function () {}, resize: function () {}, setStats: function () {},
         applyMessage: function () { return false; }, reset: function () {},
         getRange: function () { return null; }
       };
-      var demText = $('dem-overlay-text');
-      if (demText) demText.textContent = 'DEM 3D view unavailable (WebGL): ' + String(err2);
+    } else {
+      try {
+        demViewer = new DemViewer($('dem-canvas'), { onStats: onDemStats });
+        demViewer.setActive(false);
+      } catch (err2) {
+        console.error('[lidar] DEM viewer failed to start:', err2);
+        demViewer = {
+          setActive: function () {}, resize: function () {}, setStats: function () {},
+          applyMessage: function () { return false; }, reset: function () {},
+          getRange: function () { return null; }
+        };
+        var demText = $('dem-overlay-text');
+        if (demText) demText.textContent = 'DEM 3D view unavailable (WebGL): ' + String(err2);
+      }
     }
 
     bindViewControls();
@@ -748,16 +765,20 @@
     setMode('live');
     setView('front');
     connectWs();
-    connectMapWs();
-    connectDemWs();
+    if (!LIVE_ONLY) {
+      connectMapWs();
+      connectDemWs();
+    }
     pollStatus();
     state.statusTimer = setInterval(pollStatus, 1000);
 
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) {
         if (!state.ws || state.ws.readyState > 1) connectWs();
-        if (!state.mapWs || state.mapWs.readyState > 1) connectMapWs();
-        if (!state.demWs || state.demWs.readyState > 1) connectDemWs();
+        if (!LIVE_ONLY) {
+          if (!state.mapWs || state.mapWs.readyState > 1) connectMapWs();
+          if (!state.demWs || state.demWs.readyState > 1) connectDemWs();
+        }
       }
     });
   });

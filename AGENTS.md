@@ -4169,3 +4169,68 @@ power-mode change. Nothing committed or pushed.
 ## Next
 
 - User has "a big task" pending; no work started yet.
+
+---
+
+# 2026-12-15 (later) — `start_record.sh` opens the stripped-down live web UI
+
+## Scope
+
+Recording mode now also starts the old web UI in **live-only** mode:
+local URL, same-LAN URL and Cloudflare Quick Tunnel URL are printed in the
+terminal/log.  No GLOBAL MAP and no DSM: no map exporter, no map ingest
+(port 8766), no DSM worker, no map/DSM WebSockets.  Live cloud views
+(front/back/left/right/top/free), colour mode and max-points are unchanged.
+`--no-web` (or `RECORD_NO_WEB=1`) disables the web UI; `NO_TUNNEL=1` disables
+Cloudflare.
+
+## Files changed
+
+- `scripts/start_record.sh`
+  - new `--no-web`, env `LIDAR_WEB_PORT` (5000), `LIDAR_WEB_HOST` (0.0.0.0),
+    `LIDAR_INGEST_PORT` (8765), `NO_TUNNEL`;
+  - preflight checks Python 3 + `flask`/`flask_sock` and free web/ingest
+    ports before creating the session directory;
+  - starts `webapp/app.py --live-only` after roscore, waits for
+    `/api/status`, prints local + LAN (default-route IP) URLs, starts
+    `watch_tunnel_url` to print the Cloudflare URL when ready;
+  - starts `ros_bridge.py` on the raw `sensor_msgs/PointCloud2` topic via
+    `rosrun lidar_web_bridge` (ROS_PACKAGE_PATH now includes `ros_pkg`);
+  - if input is CustomMsg (not PointCloud2), warns that the web live view
+    cannot read it and skips the bridge;
+  - shutdown order: recorder -> web watcher/bridge/Flask -> FAST-LIO2 ->
+    driver/roscore; `disown` avoids shell "Terminated" messages;
+  - fixed `ls` check for first chunk (false 30 s warning when only `.pcd`
+    or `.pcd.tmp` existed): uses `compgen -G`.
+- `webapp/app.py`
+  - `--live-only`: skips `MapIngestServer` (no port 8766), passes
+    `live_only=True` to the template, prints live-only banner lines.
+- `webapp/templates/index.html`
+  - `body.live-only` + `data-live-only="1"`; hides SLAM/Global Map/DSM
+    cards, DSM tab, global map mode button, map controls, SLAM/map HUD;
+    Dashboard subtitle/endpoints adapt.
+- `webapp/static/css/style.css`
+  - `.live-only` hide rules.
+- `webapp/static/js/app.js`
+  - `LIVE_ONLY` flag: does not connect `/ws/map` or `/ws/dem`, skips map/dem
+    rendering, skips creating `DemViewer`, guards tabs/mode controls.
+
+## Verified (laptop, no sensor)
+
+- `bash -n scripts/start_record.sh`, `node --check app.js/viewer.js`,
+  `python3 -m py_compile webapp/app.py` — clean.
+- `python3 -m unittest tests.test_status_lag tests.test_dsm
+  tests.test_slam_voxel tests.test_eval_dsm tests.test_record_report
+  tests.test_record_session` -> 112 tests OK.
+- Replay (`/tmp/opencode/rec120.bag`, `--replay`, 20–35 s):
+  - live bridge: `/api/status` showed `lidar_active=True`,
+    `bridge_connected=True`, `fps=10.07`, `points=19968`, frames counted;
+  - `/ws/points` returned HTTP 101 and a binary frame;
+  - port 8766 NOT listening;
+  - `NO_TUNNEL=1`: printed local + LAN URLs, `report verdict PASS`;
+  - tunnel ON: watcher printed `https://...trycloudflare.com` ~11 s after
+    start; no cloudflared/Flask/ROS processes left after exit;
+  - false `WARNING: no chunk file appeared within 30 s` gone; `RECORDING
+    STARTED` banner printed; no `Terminated` line.
+- NOT verified: actual sensor/Nano run of this web-integrated mode; browser
+  visual check (only HTML/JS/CSS and API/WebSocket tested).

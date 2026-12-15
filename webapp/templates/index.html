@@ -6,7 +6,7 @@
   <title>LiDAR Live · Livox Mid-360</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
 </head>
-<body>
+<body{% if live_only %} class="live-only" data-live-only="1"{% endif %}>
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark"></span>
@@ -33,7 +33,11 @@
     <section class="tab-panel active" id="tab-dashboard">
       <div class="panel-head">
         <h1>System Dashboard</h1>
+        {% if live_only %}
+        <p>Live status of the LiDAR, IMU, ROS bridge, point-cloud stream and remote access.</p>
+        {% else %}
         <p>Live status of the LiDAR, IMU, ROS bridge, FAST-LIO2 mapping, DSM processing and remote access.</p>
+        {% endif %}
       </div>
 
       <div class="card-grid">
@@ -85,12 +89,12 @@
           <div class="metric" id="metric-ws">Disconnected</div>
           <dl class="kv">
             <div><dt>Browser clients</dt><dd id="kv-clients">0</dd></div>
-            <div><dt>Endpoints</dt><dd>/ws/points · /ws/map · /ws/dem</dd></div>
+            <div><dt>Endpoints</dt><dd>{% if live_only %}/ws/points{% else %}/ws/points · /ws/map · /ws/dem{% endif %}</dd></div>
             <div><dt>Protocol</dt><dd id="kv-wsproto">—</dd></div>
           </dl>
         </article>
 
-        <article class="card">
+        <article class="card live-only-hide">
           <div class="card-head"><h2>FAST-LIO2 SLAM</h2><span class="badge" id="badge-slam">—</span></div>
           <div class="metric" id="metric-slam">Offline</div>
           <dl class="kv">
@@ -102,7 +106,7 @@
           </dl>
         </article>
 
-        <article class="card">
+        <article class="card live-only-hide">
           <div class="card-head"><h2>Global Map</h2><span class="badge" id="badge-map">—</span></div>
           <div class="metric" id="metric-map">0 <small>pts</small></div>
           <dl class="kv">
@@ -114,7 +118,7 @@
           <p class="hint">Incremental tiles from FAST-LIO2; complete map is never re-sent per frame.</p>
         </article>
 
-        <article class="card">
+        <article class="card live-only-hide">
           <div class="card-head"><h2>DSM</h2><span class="badge" id="badge-dem">—</span></div>
           <div class="metric" id="metric-dem">Idle</div>
           <dl class="kv">
@@ -232,10 +236,10 @@ rostopic hz /livox/imu</code></pre>
         <div class="hud hud-top-right">
           <span class="hud-stat"><b id="view-fps">0.0</b> fps</span>
           <span class="hud-stat"><b id="view-points">0</b> pts</span>
-          <span class="hud-stat"><b id="map-hud-points">0</b> map pts</span>
+          <span class="hud-stat live-only-hide"><b id="map-hud-points">0</b> map pts</span>
           <span class="hud-stat"><i class="dot" id="view-ws-dot"></i><span id="view-ws-text">WS</span></span>
           <span class="hud-stat"><i class="dot" id="view-lidar-dot"></i>LIDAR</span>
-          <span class="hud-stat"><i class="dot" id="view-slam-dot"></i>SLAM</span>
+          <span class="hud-stat live-only-hide"><i class="dot" id="view-slam-dot"></i>SLAM</span>
         </div>
         <div class="hud hud-bottom-left" id="color-legend">
           <span class="legend-title" id="legend-title">HEIGHT</span>

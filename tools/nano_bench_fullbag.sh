@@ -14,6 +14,7 @@
 #     maximum lag_s, peak RSS, minimum available RAM, final backlog
 #
 # It does NOT change the power mode.  It verifies MAXN and refuses to start
+# (set ALLOW_ANY_POWER=1 to run in another mode, e.g. 5W, and record it)
 # otherwise.  `jetson_clocks` is applied only with APPLY_CLOCKS=1 (needs sudo).
 #
 # Usage (on the Nano, from the repo root):
@@ -65,8 +66,12 @@ say() { echo "$@" | tee -a "$OUT/summary.txt"; }
 } > "$OUT/env.txt" 2>&1
 
 if ! grep -q "NV Power Mode: *MAXN" "$OUT/env.txt"; then
-  say "bench: ERROR not in MAXN mode. Run 'sudo nvpmodel -m 0' and retry."
-  exit 2
+  if [ "${ALLOW_ANY_POWER:-0}" = "1" ]; then
+    say "bench: WARNING power mode is NOT MAXN (ALLOW_ANY_POWER=1); continuing"
+  else
+    say "bench: ERROR not in MAXN mode. Run 'sudo nvpmodel -m 0' and retry."
+    exit 2
+  fi
 fi
 if [ "$APPLY_CLOCKS" = "1" ]; then
   sudo -n jetson_clocks 2>/dev/null || { echo "bench: jetson_clocks needs sudo" >&2; exit 2; }

@@ -3773,3 +3773,201 @@ frame skipping. Different fixes.
   ~19,968 points) and the delivered-frame counter, not read from process RSS.
 * Machine-readable copies: `/tmp/opencode/nano_matpre/` (`mat_pre.txt` 5,874
   rows, `frames.txt`, `stats.txt`).
+
+---
+
+# 2026-12-15 — standalone recording mode (`scripts/start_record.sh`)
+
+## Goal
+
+A recording mode that is **separate from the dashboard**: Livox driver +
+FAST-LIO2 + one recorder node, writing chunked PCD/IMU/odometry data to disk on
+both the laptop and the Jetson Nano. No Flask, no WebSocket bridge, no DSM, no
+map exporter, no RViz, no cloudflared tunnel, and never the `builtin` ICP
+backend. The user runs the physical Nano test; everything below was validated
+on the laptop without a sensor through the explicit `--replay` path.
+
+## Files (all new; no existing script, config or launch file was modified)
+
+| File | Role |
+| --- | --- |
+| `scripts/start_record.sh` | Entry point: args/profile/session dir, driver or `--replay` input, roslaunch, backend verification, recorder, watchdog, ordered shutdown, summary, permission fix |
+| `slam_ws/src/lidar_slam_bridge/launch/mid360_record.launch` | Converter + `laserMapping` only, same config/params as `mid360_slam_web.launch`; adds an `imu_topic` arg that also overrides `common/imu_topic` |
+| `.../scripts/record_core.py` | ROS-free core: PCD stream writer, CSV writers, bounded queue, session/index/health bookkeeping, `/proc` samplers. Importable by Python 3 so the tests need no ROS |
+| `.../scripts/record_session.py` | Python 2 rospy node: subscribes `/cloud_registered`, `/livox/imu`, `/Odometry`, writer + health threads, clean shutdown, `session.json` |
+| `tests/test_record_session.py` | 17 unit tests (PCD header/body, queue drops, chunk rollover, CSV formats, health, metadata) |
+
+`scripts/start_record.sh` is mode 755; the recorder writes 777 directories and
+666 files, and `chown`s the topmost directory it created back to `$SUDO_USER`
+when started with `sudo` (otherwise a root run would own `~/sayooj/...`).
+
+`git status` shows only these five untracked files plus the pre-existing
+`M slam_ws/src/FAST_LIO` (Release-build fix) and `M tools/nano_bench_fullbag.sh`.
+Nothing was committed or pushed.
+
+## Commands
+
+```bash
+# field path, laptop
+./scripts/start_record.sh --live
+
+# field path, Jetson (uses the nano profile: ~/mx_ws, livox_ros_driver2)
+./scripts/start_record.sh --nano --live
+
+# add a raw rosbag of /livox/lidar, /livox/imu, /Odometry to the session
+./scripts/start_record.sh --live --bag
+
+# no sensor attached: replay a bag through the exact same path
+./scripts/start_record.sh --replay /path/to/livox.bag
+
+# options
+--chunk-seconds N (default 60)  --queue-size N (default 40)
+--min-free-gb G (default 1.0)   --session-root DIR
+--laptop | --nano | --profile=NAME   -h | --help
+```
+
+Exit codes: `0` clean stop, `130` Ctrl+C, `143` SIGTERM, `1` recording failure,
+`2` bad invocation / missing dependency / failed preflight. 130/143 still mean
+the data was finalized — read the `RESULT` line.
+
+Environment: `LIDAR_PROFILE`, `FASTLIO_WS`, `LIDAR_TOPIC`, `IMU_TOPIC`,
+`LIDAR_QUEUE_SIZE` (3), `LIDAR_BUFFER_SIZE` (3), `IMU_QUEUE_SIZE` (200000),
+`RECORD_CHUNK_SECONDS/QUEUE_SIZE/MIN_FREE_GB/ROOT`,
+`RECORD_REPLAY_SECONDS`, `RECORD_STOP_TIMEOUT` (30), `RECORD_DRIVER_TIMEOUT`
+(90), `SLAM_LIDAR_TIMEOUT` (120), plus the `LIVOX_*` variables forwarded to
+`scripts/start_live.sh`.
+
+## What a session contains
+
+`~/sayooj/sensor_recording/<YYYY-MM-DD>/<HH-MM-SS>/` (never reused; a new
+`HH-MM-SS` per invocation):
+
+| File | Content |
+| --- | --- |
+| `chunk_NNNN.pcd` | Binary PCD, `x y z intensity` float32, `frame_id camera_init`, no downsampling. Written streaming to `.tmp`, renamed at close with the real `POINTS` count in the header |
+| `chunk_NNNN_imu.csv` | `stamp_ros_s,host_stamp_s,acc_x_g,acc_y_g,acc_z_g,gyro_x_rad_s,gyro_y_rad_s,gyro_z_rad_s` |
+| `chunk_NNNN_odom.csv` | `stamp_ros_s,host_stamp_s,x_m,y_m,z_m,qx,qy,qz,qw` + the six twist components as published |
+| `index.csv` | one row per closed chunk; `scans_processed` and `dropped_scans` are literal `n/a` (FAST-LIO2 does not report them, so they are never invented) |
+| `health.csv` | 1 Hz `cpu_pct, mem, cpu_temp_c, cpu_freq_mhz, disk_free_gb, queue_len, dropped_*, fastlio_lag_s, cloud_hz, imu_hz, odom_hz, recording_active` |
+| `session.json` | schema, platform/profile, power mode, `slam.*` (binary path, build type, message package, topics, verified message types), `sensor.*` (driver, config, extrinsics), `pcd/units/timestamp_conventions`, git commit/branch/dirty, runtime summary and final `status` |
+| `recording.log`, `recorder.stdout.log`, `slam.log`, `driver.log`, `roscore.log` | logs |
+| `raw_livox_HHMMSS.bag` | only with `--bag` |
+
+**Units are documented, never converted.** Livox publishes acceleration in **g**
+(`lidar_imu_data_queue.h`: `Unit:g`) and gyro in rad/s; the CSV keeps those
+values verbatim. Position is metres in `camera_init`; `nav_msgs/Odometry.twist`
+is normally zero because FAST-LIO2 does not populate it, and `session.json`
+says so.
+
+Chunking is driven by the **LiDAR stamp** (`/cloud_registered` header stamp):
+a scan belongs to the chunk its stamp falls in, so no message is lost at a
+rollover and a chunk boundary never splits a scan. IMU/odometry rows are
+appended to the currently open chunk. `fastlio_lag_s` is left blank when
+`|now - lidar_stamp| > 3600 s` (bag-time or unsynchronized sensor clocks), so
+the column never shows a bogus multi-hour number.
+
+## Safety and verification built into `start_record.sh`
+
+* Refuses `SLAM_BACKEND=builtin` and any backend other than FAST-LIO2.
+* Resolves the FAST-LIO2 workspace through `scripts/fastlio2_ws.sh`, then
+  verifies the **running** `/laserMapping` binary path, that it is the one in
+  that workspace, that exactly one instance runs, and the real types of
+  `/cloud_registered`, `/livox/imu`, `/Odometry` before a single byte is written.
+* Reuses an already-running rosbag/rosmaster/driver instead of starting a
+  duplicate; a second live stack is not started.
+* Bounded queue (default 40 messages) with counted drops per topic; drops are
+  written to `session.json`, `health.csv` and the log, never silently ignored.
+* Disk watchdog stops the recording below `--min-free-gb`.
+* SIGINT/SIGTERM path: rosbag finalized first, then the recorder (SIGINT,
+  flush + header rewrite + rename), and only then FAST-LIO2/driver/roscore are
+  killed. A failure still finalizes, keeps completed chunks, and reports
+  `RESULT: FAILED`.
+* Nano 5 W mode is detected and warned about (7.7–8.5 Hz measured), but the
+  power mode is never changed by the recorder.
+
+## Laptop validation performed (no sensor)
+
+`--replay` is **validation only**: it runs `rosbag play --quiet
+--bags=<file> --topics /livox/lidar /livox/imu` and feeds the identical
+converter → FAST-LIO2 → recorder path. Nothing about it is used in the field
+path.
+
+* `python3 -m unittest tests.test_record_session -v` → **17 OK**.
+  Regressions: `tests.test_dsm tests.test_slam_voxel tests.test_eval_dsm` →
+  **57 OK**, `python2 tests/test_loop_closure.py` → 1 OK.
+  `python2 -m py_compile` and `python3 -m py_compile` (core) clean; `bash -n`
+  clean.
+* Run A (75 s replay, 60 s chunks): 1 chunk, 581 scans, 2,931,643 points,
+  11,624 IMU, 581 odom, `0` queue drops; PCD header `POINTS` matched the body
+  exactly (2,931,643 × 16 B + 218 B header); all CSV headers correct; dirs 777,
+  files 666; `status: complete`.
+* Run B (20 s chunks + `--bag`, stopped with SIGTERM): 4 chunks
+  (200/193/200/65 scans), 3,347,465 points, 658 scans, 13,147 IMU, 659 odom;
+  `raw_livox_164301.bag` written; shutdown order "rosbag stopped" → "recorder
+  stopped cleanly" → `RESULT: OK`; every chunk `complete`; no `.tmp` left.
+* Run C (true SIGINT from a Python parent, i.e. Ctrl+C): exit `130`,
+  `RESULT: OK`, chunk finalized, `status: complete`.
+* Run D (SIGINT, metadata re-check after the fixes below): `session.json`
+  reports `extrinsics_T_lidar_in_imu_m = "-0.011, -0.02329, 0.04412"`,
+  `extrinsics_R = "1, 0, 0, 0, 1, 0, 0, 0, 1"`, `recording.replay.bag/seconds`,
+  `sensor.driver = "no driver (validation replay, ...)"`, `errors: []`.
+* `index.csv` review: `scans_processed` and `dropped_scans` are `n/a` in every
+  row, `status/reason` (`interval`, `rospy shutdown`) are meaningful.
+
+Bugs found and fixed during this validation:
+
+1. PCD header written as `str` under Python 3 (tests only) — now bytes, and the
+   length check uses the encoded header.
+2. Truncated `PointCloud2` payloads were not detected — the required length is
+   now `max(offset + (count-1)*point_step + itemsize, count*point_step)`.
+3. `yaml_block` used `sed -n "/key:/,/]/p"`; GNU sed never tests the end address
+   on the start line, so the single-line `extrinsic_T` block swallowed
+   `extrinsic_R` and `session.json` reported the rotation as the translation.
+   Replaced with an awk bracket walker.
+4. `sensor.driver` was hard-coded to `livox_ros_driver2` (wrong on the laptop)
+   and claimed a config file during replay; now derived, and replay mode is
+   recorded explicitly.
+5. `fastlio_lag_s` printed `590330` for bag-time stamps (~7 days) — blanked
+   beyond the 3600 s guard.
+6. Exit-code documentation now covers 130/143.
+
+## Known limitations / caveats
+
+* `--replay` is a validation aid, not a supported recording workflow; it plays
+  only `/livox/lidar` and `/livox/imu` and the run stops when the bag ends.
+* With `--bag` on this 4-core laptop, run B dropped 215 of 14,679 messages
+  (198 IMU, 8 odom, 9 cloud) while `rosbag record` wrote the same topics from
+  the same SD disk. Drops are counted and reported; raising `--queue-size` is
+  the mitigation. Run A/C/D without `--bag` dropped nothing.
+* `scans_processed` / `dropped_scans` are `n/a` by design: FAST-LIO2's input
+  queue (default 3, oldest dropped) is not observable from outside, so those
+  counters cannot be measured honestly. The exported chunk data is complete
+  for what FAST-LIO2 actually published.
+* FAST-LIO2 registered ~5,000 points per scan here (`point_filter_num: 3`,
+  `blind: 0.5`); a 20 s chunk is ~1 M points / ~14 MB, so 60 s chunks are
+  ~40 MB. A 10-minute session is ~400 MB of PCD plus ~1.4 GB if `--bag` is
+  also used.
+* On the Nano, 5 W mode registers 7.7–8.5 Hz instead of 10 Hz (see the
+  2026-12-14 sections); the recorder warns but does not change the power mode.
+* `kill -INT` on a script started with `&` from a non-interactive shell is
+  ignored by bash (async jobs start with SIGINT ignored). That is a test-harness
+  artifact, not a script bug — a real Ctrl+C or a Python-parent SIGINT works.
+* Not validated here: the physical sensor, the Nano, `--nano` profile in a real
+  run, and a full-length session (only 75 s / 73 s / 30 s replays).
+
+## First physical validation (user, on the Nano)
+
+```bash
+cd ~/sayooj/LiDARdashboard
+git status                       # expect the 5 new files, nothing else
+sudo ./scripts/start_record.sh --nano --live
+# in another shell:
+ls -l ~/sayooj/sensor_recording/$(date +%F)/*/
+rostopic hz /cloud_registered /livox/imu /Odometry
+# Ctrl+C in the first shell, then read:
+grep -E 'RESULT|status|chunks' -A2 ~/sayooj/sensor_recording/$(date +%F)/*/recording.log
+```
+
+Check in `session.json`: `slam.binary` = `~/mx_ws/devel/lib/fast_lio/...`,
+`slam.message_package` = `livox_ros_driver2`, `status: complete`,
+`errors: []`; and that the last chunk's `POINTS` header matches its file size.

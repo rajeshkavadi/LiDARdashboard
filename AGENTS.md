@@ -3971,3 +3971,105 @@ grep -E 'RESULT|status|chunks' -A2 ~/sayooj/sensor_recording/$(date +%F)/*/recor
 Check in `session.json`: `slam.binary` = `~/mx_ws/devel/lib/fast_lio/...`,
 `slam.message_package` = `livox_ros_driver2`, `status: complete`,
 `errors: []`; and that the last chunk's `POINTS` header matches its file size.
+
+---
+
+# 2026-12-15 (later) — recording hardening before the first Nano field test
+
+Scope: `scripts/start_record.sh`, `record_core.py`, `record_session.py`,
+`mid360_record.launch`, `scripts/start_live.sh`, `tests/test_record_session.py`.
+No DSM, dashboard, WebSocket, FAST-LIO2 parameter, extrinsic or Nano
+power-mode change. Nothing committed or pushed.
+
+## The three review issues, verified in code then fixed
+
+1. **One shared queue starved the cloud stream.** `BoundedEventQueue` had a
+   single FIFO; 200 Hz IMU filled it and 10 Hz `/cloud_registered` messages
+   were the first thing dropped. Replaced by `MultiStreamQueue`:
+   independent capacities, independent overflow counters, per-stream
+   high-water marks, rotating round-robin dequeue (no stream can starve
+   another). Defaults from `--queue-size N` (base 40): imu `100N` (4000),
+   odom `10N` (400), cloud `max(4, N/2)` (20), input 200. `--queue-imu`,
+   `--queue-odom`, `--queue-cloud` override individually.
+2. **No measured input vs processed count.** Added a lightweight
+   `rospy.AnyMsg` subscriber on the raw LiDAR topic that parses only
+   `seq + header.stamp` (`header_stamp_from_serialized`, 12 bytes, payload
+   never deserialised). `index.csv` now has `registered_scans` **and**
+   `input_scans` and `registered_pct`. `scans_processed`/`dropped_scans` stay
+   literal `n/a` with a reason: FAST-LIO2's internal queue is not observable
+   from outside, so those counters cannot be measured honestly. A `/rosout`
+   subscriber counts `/laserMapping`'s own `No point, skip this scan`,
+   `lidar buffer full`, `lidar loop back` at session level.
+3. **Lag was not same-clock-domain.** `LagTracker` reports
+   `latest raw LiDAR input header.stamp - latest /cloud_registered
+   header.stamp`, both sensor/bag clock (host clock never used). Backward
+   jump > 2 s on either side (or forward > 600 s) drops the pairing and counts
+   a reset; `|lag| > 600 s` is reported invalid instead of a bogus number.
+   Recorded at ~1 Hz in `health.csv` (`fastlio_lag_s`, `lag_valid`,
+   `lag_resets`). Steady state is ≈ −0.1 s because FAST-LIO2 stamps
+   `/cloud_registered` at scan **end** while the input counter sees scan
+   **start** — this is documented, not an error.
+
+## Other changes
+
+* **Timestamp chunking with a reorder window.** Chunks are indexed by sensor
+  stamp (`origin = first cloud stamp`, `chunk k = [origin + k·cs, +cs)`), not
+  arrival order. A chunk stays open `--reorder-seconds` (default 5 s) after
+  its end so delayed IMU/odometry still lands in its own chunk; beyond that a
+  row is attributed to the oldest open chunk and counted `late_imu`/
+  `late_odom` (kept, never silently dropped). Rows before the first cloud are
+  buffered (`PENDING_LIMIT = 50000`, overflow counted) and flushed once the
+  origin exists. At most `max_open_chunks = 4` chunk files are open; chunk
+  index gaps are counted in `chunks_skipped`.
+* **Live preflight, before the session dir is created, never kills anything:**
+  refuses if `rosbag play` is running, if `/use_sim_time` is true, or if
+  `/livox/lidar` is published by a node whose name does not contain `livox`.
+  Bug found and fixed here: Ubuntu 18.04's **mawk 1.3.3 silently fails to
+  match the `[[:space:]]` POSIX class**, so the publisher parser matched
+  nothing and the check passed every publisher. The parser now matches on the
+  first field (`$1 == "*"`); `grep -E`/bash `case` uses of `[[:space:]]` are
+  unaffected.
+* **Minimal sudo / normal-user run.** `start_live.sh` uses `priv()` (`sudo -n`
+  or direct if root) only for the sensor network setup. Running
+  `start_record.sh` as root still works but warns and `chown`s the new session
+  to `$SUDO_USER` immediately, so files are the invoking user's. Dirs 777,
+  files 666.
+* **Direct CustomMsg input, opt-in and verified.** `--input-format
+  auto|pointcloud2|custommsg` (`--custommsg`/`--pointcloud2` aliases). `auto`
+  keeps the proven converter. `--custommsg` is refused early unless the
+  FAST-LIO2 build's message package is `livox_ros_driver2`. After the topic is
+  live, `start_record.sh` reads the real `rostopic type` and picks
+  converter vs direct; an explicit request that contradicts the publisher or
+  the build is refused (no silent fallback). `start_live.sh` gained
+  `LIVOX_XFER_FORMAT` (0/1/2, validated) forwarded to the driver launch.
+* `session.json` schema is `lidar_record_session/2` and records queues,
+  reorder window, input-counter method, lag semantics, FAST-LIO2 events and
+  the resolved launch args.
+
+## What was measured (laptop `--replay`, no sensor)
+
+* `python3 -m unittest tests.test_record_session` → **41 OK**; regressions
+  `tests.test_dsm tests.test_slam_voxel tests.test_eval_dsm` → **57 OK**;
+  `python2 tests/test_loop_closure.py` → 1 OK; `py_compile` py2/py3 and
+  `bash -n scripts/*.sh` clean.
+* End-to-end replay of `/tmp/opencode/rec120.bag` (120 s, `--chunk-seconds 10`):
+  exit 0, **11 chunks**, 5,077,478 points, **1016 registered / 1016 input
+  (100.0 %)**, 20,318 IMU, 1016 odom, late 0/0, 0 queue drops, lag −0.100 s
+  valid, `/rosout` `skip_no_point=1`, every PCD `POINTS` == body, all CSV
+  headers correct, files 666 / dirs 777, `session.json` complete.
+* Live preflight: fake `rosbag play` → exit 2, no session dir; `/use_sim_time
+  true` → exit 2, no session dir; **unexpected publisher → exit 2, no session
+  dir, nothing killed** (after the mawk fix).
+
+## Limitations
+
+* **No physical sensor and no Jetson run.** All validation is laptop
+  `--replay`.
+* The laptop FAST-LIO2 build is `livox_ros_driver`, so `--custommsg` is
+  correctly refused here; the converter path is what was exercised. The Nano
+  build (`livox_ros_driver2`, `~/mx_ws`) supports `--custommsg` but it was
+  **not** tested.
+* One replay chunk showed `107.1 %` registered: cloud is stamped at scan end
+  and the input counter at scan start, so in a 10 s boundary window one scan
+  can straddle. Whole-session totals are 100 %.
+* `scans_processed`/`dropped_scans` remain `n/a` by design (not observable).

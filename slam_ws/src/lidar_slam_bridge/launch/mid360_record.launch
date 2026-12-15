@@ -3,13 +3,27 @@
     FAST-LIO2 for the standalone recorder (scripts/start_record.sh).
 
     This is deliberately a subset of mid360_slam_web.launch:
-      * the PointCloud2 -> Livox CustomMsg converter (same as live/dashboard),
+      * optionally the PointCloud2 -> Livox CustomMsg converter,
       * laserMapping with the SAME validated configuration and parameters.
 
     It does NOT start the web exporter, Flask, the live bridge, the DSM worker,
     RViz or the Livox driver.  The recorder node is started separately by
     start_record.sh so the shell can verify the FAST-LIO2 backend first and
     signal the recorder for a clean shutdown before tearing the stack down.
+
+    Input format is chosen by start_record.sh, which verifies the running
+    driver's message type first:
+
+      use_converter:=true   PointCloud2 driver -> livox_pc2_to_custom.py ->
+                            CustomMsg on custom_topic -> FAST-LIO2
+                            (required when FAST-LIO2 is built against
+                            livox_ros_driver and the driver publishes
+                            sensor_msgs/PointCloud2, e.g. the laptop build)
+
+      use_converter:=false  the driver publishes the CustomMsg type that this
+                            FAST-LIO2 build subscribes to (e.g. Nano ~/mx_ws
+                            built against livox_ros_driver2, driver
+                            xfer_format=1) -> slam_lidar_topic is used directly
 
     The configuration file, point filter, iteration count and queue arguments
     must stay identical to mid360_slam_web.launch: recording has to see exactly
@@ -19,6 +33,10 @@
   <arg name="imu_topic" default="/livox/imu" />
   <arg name="custom_topic" default="/livox/lidar_custom" />
   <arg name="custom_msg_pkg" default="livox_ros_driver" />
+  <arg name="use_converter" default="true" />
+  <!-- Topic FAST-LIO2 subscribes to.  Converter mode -> custom_topic;
+       direct mode -> input_topic (the driver's CustomMsg topic). -->
+  <arg name="slam_lidar_topic" default="$(arg custom_topic)" />
   <!-- Live-mode queue defaults (bounded memory).  A full queue drops the
        OLDEST scans; the recorder cannot count those, see session.json. -->
   <arg name="lidar_queue_size" default="3" />
@@ -26,16 +44,21 @@
   <arg name="lidar_buffer_size" default="3" />
 
   <!-- PointCloud2 -> Livox CustomMsg, preserving real point timestamps. -->
-  <node pkg="lidar_slam_bridge" type="livox_pc2_to_custom.py"
-        name="livox_pc2_to_custom" output="screen">
-    <param name="input_topic" value="$(arg input_topic)" />
-    <param name="output_topic" value="$(arg custom_topic)" />
-    <param name="custom_msg_pkg" value="$(arg custom_msg_pkg)" />
-  </node>
+  <group if="$(arg use_converter)">
+    <node pkg="lidar_slam_bridge" type="livox_pc2_to_custom.py"
+          name="livox_pc2_to_custom" output="screen">
+      <param name="input_topic" value="$(arg input_topic)" />
+      <param name="output_topic" value="$(arg custom_topic)" />
+      <param name="custom_msg_pkg" value="$(arg custom_msg_pkg)" />
+    </node>
+  </group>
 
   <!-- FAST-LIO2 (upstream hku-mars FAST_LIO package name: fast_lio). -->
   <rosparam command="load"
             file="$(find lidar_slam_bridge)/config/mid360_web.yaml" />
+  <!-- mid360_web.yaml pins /livox/lidar_custom; this is what selects the
+       converter output or the driver's CustomMsg topic for this run. -->
+  <param name="common/lid_topic" value="$(arg slam_lidar_topic)" />
   <param name="common/lid_queue_size" type="int" value="$(arg lidar_queue_size)" />
   <param name="common/imu_queue_size" type="int" value="$(arg imu_queue_size)" />
   <param name="common/lidar_buffer_size" type="int" value="$(arg lidar_buffer_size)" />

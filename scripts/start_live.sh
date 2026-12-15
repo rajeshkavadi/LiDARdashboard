@@ -34,6 +34,11 @@
 #   LIVOX_NM_UNMANAGE    1 to stop NetworkManager managing the LiDAR interface
 #   LIVOX_READY_TIMEOUT  seconds to wait for the first /livox/lidar frame (25)
 #   LIVOX_READY_CHECK    0 to disable that readiness report
+#   LIVOX_XFER_FORMAT    0 = PointCloud2 (dashboard, default),
+#                        1 = CustomMsg (direct FAST-LIO2 input),
+#                        2 = PointCloud2 in the driver2 type
+#                        Only the standalone recorder sets 1; the dashboard
+#                        and scripts/start_all.sh always use 0.
 set -e
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -100,6 +105,16 @@ LIVOX_START_DRIVER="${LIVOX_START_DRIVER:-1}"
 LIVOX_NM_UNMANAGE="${LIVOX_NM_UNMANAGE:-1}"
 LIVOX_READY_TIMEOUT="${LIVOX_READY_TIMEOUT:-25}"
 LIVOX_READY_CHECK="${LIVOX_READY_CHECK:-1}"
+# 0 = sensor_msgs/PointCloud2 on /livox/lidar (dashboard + converter path)
+# 1 = livox_ros_driver2/CustomMsg on /livox/lidar (direct FAST-LIO2 input)
+# 2 = livox_ros_driver2/PointCloud2
+# The dashboard needs 0; scripts/start_record.sh may request 1 when its
+# FAST-LIO2 build was compiled against livox_ros_driver2.
+LIVOX_XFER_FORMAT="${LIVOX_XFER_FORMAT:-0}"
+case "$LIVOX_XFER_FORMAT" in
+  0|1|2) ;;
+  *) echo "[live] ERROR: LIVOX_XFER_FORMAT must be 0, 1 or 2" >&2; exit 2 ;;
+esac
 
 # --host-ip may be given without a prefix.
 case "$LIVOX_HOST_CIDR" in
@@ -259,7 +274,7 @@ DRY RUN -- no network or ROS command was executed.
   ROS setup      : $ROS_SETUP
   Livox workspace: ${LIVOX_WS_SETUP:-auto ($HOME/ws_livox, $HOME/livox_ws, ...)}
   launch file    : $LIVOX_LAUNCH
-  topics         : /livox/lidar (PointCloud2), /livox/imu (Imu)
+  topics         : /livox/lidar (xfer_format=$LIVOX_XFER_FORMAT), /livox/imu (Imu)
   setup network  : $LIVOX_SETUP_NET
   start driver   : $LIVOX_START_DRIVER
 EOF
@@ -316,7 +331,12 @@ fi
 
 echo "[live] interface $IFACE, host $LIVOX_HOST_IP, LiDAR $LIVOX_IP"
 echo "[live] config $CONFIG_PATH"
-echo "[live] launching $LIVOX_LAUNCH (PointCloud2 on /livox/lidar, IMU on /livox/imu)"
+echo "[live] launching $LIVOX_LAUNCH (xfer_format=$LIVOX_XFER_FORMAT; IMU on /livox/imu)"
+if [ "$LIVOX_XFER_FORMAT" = "0" ]; then
+  echo "[live]   /livox/lidar = sensor_msgs/PointCloud2"
+else
+  echo "[live]   /livox/lidar = livox_ros_driver2/$( [ "$LIVOX_XFER_FORMAT" = "1" ] && echo CustomMsg || echo PointCloud2 )"
+fi
 
 # Report whether frames actually arrive.  A registered-but-silent topic looks
 # like a working driver in the log, but leaves the dashboard empty, so say so
@@ -350,7 +370,7 @@ fi
 
 exec roslaunch lidar_web_bridge "$LIVOX_LAUNCH" \
   user_config_path:="$CONFIG_PATH" \
-  xfer_format:=0 \
+  xfer_format:="$LIVOX_XFER_FORMAT" \
   multi_topic:=0 \
   publish_freq:=10.0 \
   frame_id:=livox_frame

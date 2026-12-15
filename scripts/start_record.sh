@@ -10,7 +10,9 @@
 #
 # This is NOT the dashboard.  It deliberately starts only:
 #   1. the Livox MID-360S driver (reusing one that is already publishing),
-#   2. the PointCloud2 -> CustomMsg converter + FAST-LIO2 (laserMapping),
+#   2. the PointCloud2 -> CustomMsg converter + FAST-LIO2 (laserMapping), or
+#      FAST-LIO2 directly when the driver publishes the CustomMsg type that the
+#      build was compiled for (--custommsg),
 #   3. record_session.py, which writes one PCD + IMU CSV + odometry CSV per
 #      chunk (60 s by default) under ~/sayooj/sensor_recording/<date>/<time>/.
 #
@@ -18,6 +20,11 @@
 # exporter, RViz, the Cloudflare tunnel or the built-in ICP backend.  The
 # backend is pinned to FAST-LIO2 and the actual running binary is verified
 # before the recorder is allowed to open a single file.
+#
+# Run it as your normal user.  Only the sensor network setup inside
+# start_live.sh needs sudo, and it uses `sudo -n` for that.  A root run is
+# supported for compatibility (files/dirs are chowned back), but it is not
+# recommended.
 #
 # Session layout (per chunk, all three files share the same chunk number):
 #   chunk_0000.pcd        binary PCD, x y z intensity (float32)
@@ -38,7 +45,22 @@
 #   --bag                     also record a raw rosbag of /livox/lidar,
 #                             /livox/imu and /Odometry in the session folder
 #   --chunk-seconds <s>       PCD/CSV chunk length (default 60)
-#   --queue-size <n>          recorder queue depth in messages (default 40)
+#   --queue-size <n>          base queue scale (default 40).  Derives the
+#                             per-stream defaults imu=100n, odom=10n, cloud=n/2
+#                             (min 4), i.e. 4000 / 400 / 20 for n=40.
+#   --queue-imu <n>           override the IMU queue depth (messages)
+#   --queue-odom <n>          override the odometry queue depth (messages)
+#   --queue-cloud <n>         override the registered-cloud queue depth
+#   --reorder-seconds <s>     keep a chunk open this long after its end so
+#                             delayed IMU/odometry still reaches it (default 5)
+#   --input-format <fmt>      auto | pointcloud2 | custommsg (default auto).
+#                             auto: PointCloud2 -> converter, unless the driver
+#                             already publishes the CustomMsg type this
+#                             FAST-LIO2 build expects.
+#   --pointcloud2             force the converter path (sensor_msgs/PointCloud2)
+#   --custommsg               force direct CustomMsg input; requires a
+#                             livox_ros_driver2 FAST-LIO2 build and a driver
+#                             publishing livox_ros_driver2/CustomMsg
 #   --min-free-gb <g>         stop recording below this free space (default 1)
 #   --session-root <dir>      default ~/sayooj/sensor_recording
 #   --replay <bag>            VALIDATION ONLY: feed /livox/lidar and /livox/imu
@@ -53,12 +75,16 @@
 #   FASTLIO_WS             FAST-LIO2 catkin workspace (else profile/auto)
 #   LIVOX_IP / LIVOX_HOST_IP / LIVOX_IFACE / LIVOX_NM_UNMANAGE ...
 #                          forwarded to scripts/start_live.sh
-#   LIDAR_TOPIC            LiDAR PointCloud2 topic      (default /livox/lidar)
+#   LIVOX_XFER_FORMAT      set automatically from --input-format (0 or 1),
+#                          forwarded to start_live.sh
+#   LIDAR_TOPIC            LiDAR topic                   (default /livox/lidar)
 #   IMU_TOPIC              IMU topic                    (default /livox/imu)
 #   LIDAR_QUEUE_SIZE       FAST-LIO2 LiDAR subscriber queue (default 3)
 #   LIDAR_BUFFER_SIZE      FAST-LIO2 internal pending-scan cap (default 3)
 #   IMU_QUEUE_SIZE         FAST-LIO2 IMU queue (default 200000)
 #   RECORD_REPLAY_SECONDS  --replay: play only this many seconds (0 = all)
+#   RECORD_REORDER_SECONDS chunk reorder window (same as --reorder-seconds)
+#   RECORD_INPUT_FORMAT    auto | pointcloud2 | custommsg (same as flag)
 #   RECORD_STOP_TIMEOUT     seconds to wait for the recorder to finalize (30)
 #   RECORD_DRIVER_TIMEOUT   seconds to wait for the first LiDAR frame (90)
 #   SLAM_LIDAR_TIMEOUT      seconds to wait for /laserMapping (120)
@@ -84,6 +110,11 @@ PROFILE_REQUESTED=""
 ORIG_ARGS=("$@")
 CHUNK_SECONDS="${RECORD_CHUNK_SECONDS:-60}"
 QUEUE_SIZE="${RECORD_QUEUE_SIZE:-40}"
+QUEUE_IMU="${RECORD_QUEUE_IMU:-}"
+QUEUE_ODOM="${RECORD_QUEUE_ODOM:-}"
+QUEUE_CLOUD="${RECORD_QUEUE_CLOUD:-}"
+REORDER_SECONDS="${RECORD_REORDER_SECONDS:-5.0}"
+INPUT_FORMAT="${RECORD_INPUT_FORMAT:-auto}"
 MIN_FREE_GB="${RECORD_MIN_FREE_GB:-1.0}"
 SESSION_ROOT="${RECORD_ROOT:-$HOME/sayooj/sensor_recording}"
 RECORDER="$HERE/slam_ws/src/lidar_slam_bridge/scripts/record_session.py"
@@ -110,6 +141,18 @@ while [ $# -gt 0 ]; do
     --chunk-seconds=*) CHUNK_SECONDS="${1#*=}" ;;
     --queue-size) need_value "$@"; QUEUE_SIZE="$2"; shift ;;
     --queue-size=*) QUEUE_SIZE="${1#*=}" ;;
+    --queue-imu) need_value "$@"; QUEUE_IMU="$2"; shift ;;
+    --queue-imu=*) QUEUE_IMU="${1#*=}" ;;
+    --queue-odom) need_value "$@"; QUEUE_ODOM="$2"; shift ;;
+    --queue-odom=*) QUEUE_ODOM="${1#*=}" ;;
+    --queue-cloud) need_value "$@"; QUEUE_CLOUD="$2"; shift ;;
+    --queue-cloud=*) QUEUE_CLOUD="${1#*=}" ;;
+    --reorder-seconds) need_value "$@"; REORDER_SECONDS="$2"; shift ;;
+    --reorder-seconds=*) REORDER_SECONDS="${1#*=}" ;;
+    --input-format) need_value "$@"; INPUT_FORMAT="$2"; shift ;;
+    --input-format=*) INPUT_FORMAT="${1#*=}" ;;
+    --custommsg) INPUT_FORMAT="custommsg" ;;
+    --pointcloud2) INPUT_FORMAT="pointcloud2" ;;
     --min-free-gb) need_value "$@"; MIN_FREE_GB="$2"; shift ;;
     --min-free-gb=*) MIN_FREE_GB="${1#*=}" ;;
     --session-root) need_value "$@"; SESSION_ROOT="$2"; shift ;;
@@ -158,6 +201,40 @@ esac
 case "$QUEUE_SIZE" in
   ''|*[!0-9]*) echo "start_record: --queue-size must be an integer" >&2; exit 2 ;;
 esac
+for _q in "$QUEUE_IMU" "$QUEUE_ODOM" "$QUEUE_CLOUD"; do
+  [ -n "$_q" ] || continue
+  case "$_q" in
+    *[!0-9]*) echo "start_record: --queue-imu/--queue-odom/--queue-cloud must be integers" >&2; exit 2 ;;
+  esac
+done
+unset _q
+case "$REORDER_SECONDS" in
+  ''|*[!0-9.]*|*.*.*) echo "start_record: --reorder-seconds must be a number" >&2; exit 2 ;;
+esac
+case "$INPUT_FORMAT" in
+  auto|pointcloud2|custommsg) ;;
+  *)
+    echo "start_record: --input-format must be auto, pointcloud2 or custommsg (got '$INPUT_FORMAT')" >&2
+    exit 2
+    ;;
+esac
+if awk -v v="$QUEUE_SIZE" 'BEGIN{exit !(v>=1)}'; then :; else
+  echo "start_record: --queue-size must be >= 1" >&2; exit 2
+fi
+if awk -v v="$REORDER_SECONDS" 'BEGIN{exit !(v>=0)}'; then :; else
+  echo "start_record: --reorder-seconds must be >= 0" >&2; exit 2
+fi
+# Per-stream queue capacities.  A shared queue let 200 Hz IMU messages occupy
+# every slot a 10 Hz registered cloud needed; these are independent now.
+case "$QUEUE_CLOUD" in
+  "") QUEUE_CLOUD=$((QUEUE_SIZE / 2)); [ "$QUEUE_CLOUD" -lt 4 ] && QUEUE_CLOUD=4 ;;
+esac
+case "$QUEUE_IMU" in
+  "") QUEUE_IMU=$((100 * QUEUE_SIZE)) ;;
+esac
+case "$QUEUE_ODOM" in
+  "") QUEUE_ODOM=$((10 * QUEUE_SIZE)) ;;
+esac
 case "$MIN_FREE_GB" in
   ''|*[!0-9.]*|*.*.*) echo "start_record: --min-free-gb must be a number" >&2; exit 2 ;;
 esac
@@ -179,6 +256,18 @@ if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ] \
   fi
 fi
 unset _sudo_home
+if [ "$(id -u)" = "0" ]; then
+  if [ -n "${SUDO_USER:-}" ]; then
+    echo "[record] WARNING: running as root via sudo. ROS nodes and the recorder" >&2
+    echo "[record]          will run as root; the session is chowned to $SUDO_USER" >&2
+    echo "[record]          afterwards.  Running ./scripts/start_record.sh as your" >&2
+    echo "[record]          normal user is preferred (sudo is only used for the" >&2
+    echo "[record]          sensor network setup)." >&2
+  else
+    echo "[record] WARNING: running as root. The session will be owned by root;" >&2
+    echo "[record]          run as your normal user unless you must not." >&2
+  fi
+fi
 case "$SESSION_ROOT" in
   "~") SESSION_ROOT="$HOME" ;;
   "~"/*) SESSION_ROOT="$HOME/${SESSION_ROOT#\~/}" ;;
@@ -287,6 +376,27 @@ FASTLIO_MSG_PKG="$(fastlio2_msg_package "$FASTLIO_WS_RESOLVED")"
 FASTLIO_BUILD="$(fastlio2_build_type "$FASTLIO_WS_RESOLVED")"
 FASTLIO_CMAKE_STATE="$(fastlio2_source_cmake_state "$FASTLIO_WS_RESOLVED")"
 
+# Input format, part 1 (static): a direct CustomMsg recording is only possible
+# when this FAST-LIO2 build was compiled against the same CustomMsg package the
+# driver publishes.  The laptop build uses livox_ros_driver; the Nano build uses
+# livox_ros_driver2.  A mismatch cannot be converted, so refuse before any
+# directory is created instead of producing an empty recording.
+if [ "$INPUT_FORMAT" = "custommsg" ] && [ "$FASTLIO_MSG_PKG" != "livox_ros_driver2" ]; then
+  echo "start_record: refusing --custommsg: this FAST-LIO2 build subscribes to" >&2
+  echo "start_record: livox_ros_driver/CustomMsg (message package: $FASTLIO_MSG_PKG)," >&2
+  echo "start_record: which the driver cannot publish directly.  Use" >&2
+  echo "start_record: --pointcloud2 (the converter path) or rebuild FAST-LIO2" >&2
+  echo "start_record: against livox_ros_driver2." >&2
+  exit 2
+fi
+if [ -z "$REPLAY_BAG" ]; then
+  case "$INPUT_FORMAT" in
+    custommsg) LIVOX_XFER_FORMAT=1 ;;
+    *)         LIVOX_XFER_FORMAT=0 ;;
+  esac
+  export LIVOX_XFER_FORMAT
+fi
+
 if [ "$FASTLIO_BUILD" != "release" ]; then
   if [ "${ALLOW_DEBUG_BUILD:-0}" != "1" ]; then
     echo "start_record: the FAST-LIO2 build in $FASTLIO_WS_RESOLVED is not Release." >&2
@@ -331,6 +441,64 @@ RECORD_DRIVER_TIMEOUT="${RECORD_DRIVER_TIMEOUT:-90}"
 SLAM_LIDAR_TIMEOUT="${SLAM_LIDAR_TIMEOUT:-120}"
 
 # ---------------------------------------------------------------------------
+# Live preflight: refuse to start when the input topic cannot be trusted.
+# Runs before the session directory is created, so a refusal leaves nothing
+# behind.  Nothing is ever killed here: the user is told what to stop.
+# ---------------------------------------------------------------------------
+ros_topic_publishers() {
+  # `rostopic info` lists each publisher as " * /node (http://host:port/)".
+  # Match on the first field instead of a [[:space:]] class: mawk 1.3.3 on
+  # Ubuntu 18.04 silently fails to match that POSIX class, which would make
+  # this check pass everything (a real bug found during validation).
+  rostopic info "$1" 2>/dev/null | awk '
+    /^Publishers:/ { on = 1; next }
+    /^Subscribers:/ { on = 0; next }
+    on && $1 == "*" { print $2 }'
+}
+
+live_preflight() {
+  local rc=0 proc pub
+  proc="$(pgrep -af 'rosbag[ ]play' 2>/dev/null | grep -v 'start_record' || true)"
+  if [ -n "$proc" ]; then
+    echo "start_record: refusing --live: a rosbag replay is already running:" >&2
+    printf '%s\n' "$proc" | sed 's/^/start_record:   /' >&2
+    echo "start_record: a replay publishes the same sensor topics and would fight" >&2
+    echo "start_record: the live driver.  Stop it (Ctrl+C there) and rerun." >&2
+    echo "start_record: nothing was killed." >&2
+    rc=1
+  fi
+  if rosnode list >/dev/null 2>&1; then
+    case "$(rosparam get /use_sim_time 2>/dev/null || echo false)" in
+      true|True|TRUE|1)
+        echo "start_record: refusing --live: /use_sim_time is true, so ROS time" >&2
+        echo "start_record: is a simulated/bag clock, not the sensor clock." >&2
+        echo "start_record: rosparam set /use_sim_time false  and rerun." >&2
+        rc=1
+        ;;
+    esac
+    for pub in $(ros_topic_publishers "$LIDAR_TOPIC"); do
+      case "$pub" in
+        *livox*) ;;  # the Livox driver (livox_lidar_publisher2)
+        *)
+          echo "start_record: refusing --live: $LIDAR_TOPIC is published by" >&2
+          echo "start_record: unexpected node '$pub'; expected only the Livox" >&2
+          echo "start_record: driver (a node name containing 'livox')." >&2
+          echo "start_record: stop that publisher and rerun; nothing was killed." >&2
+          rc=1
+          ;;
+      esac
+    done
+  else
+    echo "[record] live preflight: no ROS master yet (nothing is publishing)"
+  fi
+  return "$rc"
+}
+
+if [ -z "$REPLAY_BAG" ]; then
+  live_preflight || exit 2
+fi
+
+# ---------------------------------------------------------------------------
 # Session directory: never reuse, never overwrite.  Local host time is the
 # name.  A collision within the same second gets a numeric suffix.
 # ---------------------------------------------------------------------------
@@ -358,8 +526,13 @@ unset _d
 mkdir -p "$SESSION_ROOT/$SESSION_DATE" "$SESSION"
 [ "$CREATED_ROOT" = "1" ] && chmod 777 "$SESSION_ROOT" 2>/dev/null || true
 chmod 777 "$SESSION_ROOT/$SESSION_DATE" "$SESSION" 2>/dev/null || true
-if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ] && [ -n "$MKDIR_TOP" ]; then
-  chown -R "$SUDO_USER" "$MKDIR_TOP" 2>/dev/null || true
+if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
+  # Hand the new session to the invoking user immediately, so a failure later
+  # in startup still leaves a directory the user can remove without sudo.
+  chown "$SUDO_USER" "$SESSION_ROOT/$SESSION_DATE" "$SESSION" 2>/dev/null || true
+  if [ -n "$MKDIR_TOP" ]; then
+    chown -R "$SUDO_USER" "$MKDIR_TOP" 2>/dev/null || true
+  fi
 fi
 
 RECORD_LOG="$SESSION/recording.log"
@@ -442,6 +615,7 @@ export RECORD_MSG_PKG="$FASTLIO_MSG_PKG"
 export RECORD_FASTLIO_CONFIG="$FASTLIO_CONFIG"
 export RECORD_LAUNCH_FILE="$HERE/slam_ws/src/lidar_slam_bridge/launch/$LAUNCH_FILE"
 export RECORD_LAUNCH_ARGS="input_topic=$LIDAR_TOPIC imu_topic=$IMU_TOPIC custom_msg_pkg=$FASTLIO_MSG_PKG lidar_queue_size=$LIDAR_QUEUE_SIZE imu_queue_size=$IMU_QUEUE_SIZE lidar_buffer_size=$LIDAR_BUFFER_SIZE"
+export RECORD_INPUT_FORMAT="pending"
 if [ -n "$REPLAY_BAG" ]; then
   # No sensor and no driver in validation-replay mode: do not claim a driver
   # config that was never used.
@@ -473,7 +647,8 @@ log "session: $SESSION"
 log "profile: ${LIDAR_PROFILE:-unknown} (${MACHINE_PROFILE_FILE:-no profile file})"
 log "backend: FAST-LIO2 from $FASTLIO_WS_RESOLVED ($FASTLIO_BUILD, $FASTLIO_MSG_PKG)"
 log "power: $(power_mode)"
-log "chunk: ${CHUNK_SECONDS}s, queue ${QUEUE_SIZE}, min free ${MIN_FREE_GB} GB"
+log "chunk: ${CHUNK_SECONDS}s, reorder ${REORDER_SECONDS}s, min free ${MIN_FREE_GB} GB"
+log "queues: cloud ${QUEUE_CLOUD}, imu ${QUEUE_IMU}, odom ${QUEUE_ODOM} messages (base $QUEUE_SIZE)"
 case "$(power_mode)" in
   *"5 W"*|*"5W"*)
     log "WARNING Nano is in 5 W mode: FAST-LIO2 was measured at 7.7-8.5 Hz there"
@@ -544,29 +719,76 @@ finalize_permissions() {
   fi
 }
 
+csv_sum() {
+  # Sum a column selected by header name (not by position), so adding a column
+  # to index.csv can never silently change these totals.
+  awk -F, -v name="$2" '
+    NR == 1 { for (i = 1; i <= NF; i++) if ($i == name) col = i; next }
+    !col || $col == "" || $col == "n/a" { next }
+    { sum += $col }
+    END { printf "%d", sum + 0 }' "$1"
+}
+
 summary() {
-  local chunks points scans imu odom status_file
+  local chunks points scans input imu odom late_imu late_odom pct status_file
   chunks=$(find "$SESSION" -maxdepth 1 -name 'chunk_*.pcd' 2>/dev/null | wc -l | tr -d ' ')
   points=0
   scans=0
+  input=0
   imu=0
   odom=0
+  late_imu=0
+  late_odom=0
+  pct="n/a"
   if [ -f "$SESSION/index.csv" ]; then
-    points=$(awk -F, 'NR>1 {p+=$6} END {printf "%d", p+0}' "$SESSION/index.csv")
-    scans=$(awk -F, 'NR>1 {s+=$7} END {printf "%d", s+0}' "$SESSION/index.csv")
-    imu=$(awk -F, 'NR>1 {i+=$10} END {printf "%d", i+0}' "$SESSION/index.csv")
-    odom=$(awk -F, 'NR>1 {o+=$11} END {printf "%d", o+0}' "$SESSION/index.csv")
+    points=$(csv_sum "$SESSION/index.csv" points)
+    scans=$(csv_sum "$SESSION/index.csv" registered_scans)
+    input=$(csv_sum "$SESSION/index.csv" input_scans)
+    imu=$(csv_sum "$SESSION/index.csv" imu_samples)
+    odom=$(csv_sum "$SESSION/index.csv" odom_samples)
+    late_imu=$(csv_sum "$SESSION/index.csv" late_imu)
+    late_odom=$(csv_sum "$SESSION/index.csv" late_odom)
+    if [ "$input" -gt 0 ]; then
+      pct=$(awk -v r="$scans" -v i="$input" 'BEGIN{printf "%.1f%%", 100*r/i}')
+    fi
   fi
   status_file="$SESSION/session.json"
   log "---------------- recording summary ----------------"
   log "session : $SESSION"
-  log "chunks  : $chunks  (points $points, scans $scans, imu $imu, odom $odom)"
+  log "chunks  : $chunks  (points $points)"
+  log "scans   : $scans registered / $input input (${pct})"
+  log "rows    : imu $imu, odom $odom, late imu $late_imu, late odom $late_odom"
   if [ -f "$SESSION/index.csv" ]; then
     log "index   : $SESSION/index.csv"
-    awk -F, 'NR>1 {printf "[record]   chunk %s: points=%s scans=%s imu=%s odom=%s %s\n", $1, $6, $7, $10, $11, $12}' \
-      "$SESSION/index.csv" | tail -n 5
+    awk -F, '
+      NR == 1 { for (i = 1; i <= NF; i++) c[$i] = i; next }
+      NR > 1 {
+        printf "[record]   chunk %s: points=%s reg=%s in=%s (%s%%) imu=%s odom=%s %s\n",
+               $c["chunk"], $c["points"], $c["registered_scans"],
+               $c["input_scans"], $c["registered_pct"],
+               $c["imu_samples"], $c["odom_samples"], $c["status"]
+      }' "$SESSION/index.csv" | tail -n 5
   fi
-  if [ -f "$status_file" ]; then
+  if [ -f "$status_file" ] && command -v python3 >/dev/null 2>&1; then
+    _q="$(python3 - "$status_file" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+r = d.get("recorder", {})
+q = r.get("queue", {})
+drops = q.get("dropped", {})
+print("queue maxima: cloud %s, imu %s, odom %s; drops cloud %s, imu %s, odom %s; %s errors" % (
+    q.get("high_water", {}).get("cloud", "?"),
+    q.get("high_water", {}).get("imu", "?"),
+    q.get("high_water", {}).get("odom", "?"),
+    drops.get("cloud", 0), drops.get("imu", 0), drops.get("odom", 0),
+    len(d.get("errors", []))))
+PY
+)"
+    [ -n "$_q" ] && log "$_q"
+    unset _q
     log "status  : $(sed -n 's/.*"status": "\([^"]*\)".*/\1/p' "$status_file" | head -n 1)"
   fi
   if [ "$RECORD_FAILED" = "1" ]; then
@@ -746,6 +968,66 @@ unset _driver_ok _live_rc _i
 log "$LIDAR_TOPIC is publishing"
 
 # ---------------------------------------------------------------------------
+# Input format, part 2 (measured): read the real type of the running topic and
+# pick converter vs direct CustomMsg.  An explicit request that does not match
+# what the publisher is actually sending is refused, never silently converted.
+# ---------------------------------------------------------------------------
+CUSTOM_TOPIC="/livox/lidar_custom"
+INPUT_TYPE="$(rostopic type "$LIDAR_TOPIC" 2>/dev/null || true)"
+log "input type: ${INPUT_TYPE:-<unknown>} on $LIDAR_TOPIC"
+
+USE_CONVERTER=1
+SLAM_LIDAR_TOPIC="$CUSTOM_TOPIC"
+case "$INPUT_TYPE" in
+  sensor_msgs/PointCloud2)
+    if [ "$INPUT_FORMAT" = "custommsg" ]; then
+      die "--custommsg was requested but $LIDAR_TOPIC publishes sensor_msgs/PointCloud2. Stop the driver and rerun (a fresh --live driver is started with LIVOX_XFER_FORMAT=1), or use --pointcloud2."
+    fi
+    USE_CONVERTER=1
+    SLAM_LIDAR_TOPIC="$CUSTOM_TOPIC"
+    RECORD_INPUT_FORMAT="pointcloud2+converter"
+    ;;
+  livox_ros_driver2/CustomMsg)
+    if [ "$FASTLIO_MSG_PKG" != "livox_ros_driver2" ]; then
+      die "$LIDAR_TOPIC publishes livox_ros_driver2/CustomMsg but this FAST-LIO2 build expects $FASTLIO_MSG_PKG/CustomMsg. Start the driver with LIVOX_XFER_FORMAT=0 and use --pointcloud2 (converter), or rebuild FAST-LIO2 against livox_ros_driver2."
+    fi
+    if [ "$INPUT_FORMAT" = "pointcloud2" ]; then
+      die "--pointcloud2 was requested but $LIDAR_TOPIC publishes livox_ros_driver2/CustomMsg. Stop the driver and rerun so it starts with LIVOX_XFER_FORMAT=0, or use --custommsg."
+    fi
+    USE_CONVERTER=0
+    SLAM_LIDAR_TOPIC="$LIDAR_TOPIC"
+    RECORD_INPUT_FORMAT="custommsg"
+    ;;
+  livox_ros_driver/CustomMsg)
+    if [ "$FASTLIO_MSG_PKG" != "livox_ros_driver" ]; then
+      die "$LIDAR_TOPIC publishes livox_ros_driver/CustomMsg but this FAST-LIO2 build expects $FASTLIO_MSG_PKG/CustomMsg."
+    fi
+    if [ "$INPUT_FORMAT" = "pointcloud2" ]; then
+      die "--pointcloud2 was requested but $LIDAR_TOPIC publishes livox_ros_driver/CustomMsg."
+    fi
+    USE_CONVERTER=0
+    SLAM_LIDAR_TOPIC="$LIDAR_TOPIC"
+    RECORD_INPUT_FORMAT="custommsg"
+    ;;
+  livox_ros_driver2/PointCloud2)
+    die "$LIDAR_TOPIC publishes livox_ros_driver2/PointCloud2 (xfer_format=2), which neither the converter nor FAST-LIO2 accepts. Use LIVOX_XFER_FORMAT=0 (converter) or 1 (--custommsg)."
+    ;;
+  "")
+    die "could not read the type of $LIDAR_TOPIC (rostopic type returned nothing)"
+    ;;
+  *)
+    die "unsupported input type '$INPUT_TYPE' on $LIDAR_TOPIC (expected sensor_msgs/PointCloud2 or a Livox CustomMsg)"
+    ;;
+esac
+if [ "$USE_CONVERTER" = "1" ]; then
+  log "input path: PointCloud2 -> converter -> $CUSTOM_TOPIC (use_converter=true)"
+else
+  log "input path: direct $INPUT_TYPE -> FAST-LIO2 (use_converter=false)"
+fi
+export RECORD_INPUT_FORMAT
+export RECORD_LAUNCH_ARGS="input_topic=$LIDAR_TOPIC imu_topic=$IMU_TOPIC custom_topic=$CUSTOM_TOPIC custom_msg_pkg=$FASTLIO_MSG_PKG use_converter=$([ "$USE_CONVERTER" = "1" ] && echo true || echo false) slam_lidar_topic=$SLAM_LIDAR_TOPIC lidar_queue_size=$LIDAR_QUEUE_SIZE imu_queue_size=$IMU_QUEUE_SIZE lidar_buffer_size=$LIDAR_BUFFER_SIZE"
+
+# ---------------------------------------------------------------------------
 # 2. FAST-LIO2 (converter + laserMapping only; no exporter, no web stack)
 # ---------------------------------------------------------------------------
 log "FAST-LIO2: launching $LAUNCH_FILE"
@@ -758,7 +1040,10 @@ export ROS_PACKAGE_PATH="$HERE/slam_ws/src:${ROS_PACKAGE_PATH:-}"
 roslaunch lidar_slam_bridge "$LAUNCH_FILE" \
   input_topic:="$LIDAR_TOPIC" \
   imu_topic:="$IMU_TOPIC" \
+  custom_topic:="$CUSTOM_TOPIC" \
   custom_msg_pkg:="$FASTLIO_MSG_PKG" \
+  use_converter:="$([ "$USE_CONVERTER" = "1" ] && echo true || echo false)" \
+  slam_lidar_topic:="$SLAM_LIDAR_TOPIC" \
   lidar_queue_size:="$LIDAR_QUEUE_SIZE" \
   imu_queue_size:="$IMU_QUEUE_SIZE" \
   lidar_buffer_size:="$LIDAR_BUFFER_SIZE" \
@@ -822,10 +1107,16 @@ python2 "$RECORDER" \
   _session_dir:="$SESSION" \
   _chunk_seconds:="$CHUNK_SECONDS" \
   _queue_size:="$QUEUE_SIZE" \
+  _queue_cloud:="$QUEUE_CLOUD" \
+  _queue_imu:="$QUEUE_IMU" \
+  _queue_odom:="$QUEUE_ODOM" \
+  _reorder_seconds:="$REORDER_SECONDS" \
   _min_free_gb:="$MIN_FREE_GB" \
   _cloud_topic:=/cloud_registered \
   _imu_topic:="$IMU_TOPIC" \
   _odom_topic:=/Odometry \
+  _input_topic:="$LIDAR_TOPIC" \
+  _input_counter:=true \
   >>"$SESSION/recorder.stdout.log" 2>&1 &
 REC_PID=$!
 PIDS+=("$REC_PID")

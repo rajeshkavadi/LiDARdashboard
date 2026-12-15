@@ -6,12 +6,15 @@ Run with:
     python3 -m unittest tests.test_record_session -v
 
 The ROS node itself (record_session.py) is a thin wrapper: these tests cover
-the PCD/CSV/index writers, chunk rollover, the bounded queue and the disk guard,
-i.e. everything that can silently corrupt a recording.
+the PCD/CSV/index writers, the per-stream queues, same-clock-domain lag,
+timestamp-based chunking, the input/registered counters and the disk guard,
+i.e. everything that can silently corrupt a recording or misreport it.
 """
 
 import os
 import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -81,6 +84,17 @@ def read_pcd(path):
     return meta, body
 
 
+def read_csv_dicts(path):
+    with open(path) as fh:
+        lines = [line.rstrip("\n") for line in fh if line.strip()]
+    header = lines[0].split(",")
+    return [dict(zip(header, line.split(","))) for line in lines[1:]]
+
+
+def read_all_index(session_dir):
+    return read_csv_dicts(os.path.join(session_dir, "index.csv"))
+
+
 class PointCloud2ConversionTests(unittest.TestCase):
     def test_padded_layout_and_intensity(self):
         data, fields, point_step, count = make_cloud(4)
@@ -118,6 +132,26 @@ class PointCloud2ConversionTests(unittest.TestCase):
         packed, n, missing = record_core.pointcloud2_to_bytes(
             b"", [], 0, 0, 1)
         self.assertEqual((packed, n, missing), (b"", 0, False))
+
+
+class SerializedHeaderTests(unittest.TestCase):
+    def test_valid_stamp(self):
+        buf = struct.pack("<III", 7, 100, 500000000) + b"\x00frame_id"
+        self.assertAlmostEqual(
+            record_core.header_stamp_from_serialized(buf), 100.5)
+
+    def test_zero_stamp_is_not_a_timestamp(self):
+        buf = struct.pack("<III", 0, 0, 0)
+        self.assertIsNone(record_core.header_stamp_from_serialized(buf))
+
+    def test_short_buffer(self):
+        self.assertIsNone(record_core.header_stamp_from_serialized(b"\0" * 8))
+        self.assertIsNone(record_core.header_stamp_from_serialized(b""))
+        self.assertIsNone(record_core.header_stamp_from_serialized(None))
+
+    def test_invalid_nanoseconds(self):
+        buf = struct.pack("<III", 1, 100, 1000000000)
+        self.assertIsNone(record_core.header_stamp_from_serialized(buf))
 
 
 class PcdWriterTests(unittest.TestCase):
@@ -236,25 +270,21 @@ class SessionTests(unittest.TestCase):
                                 if n.startswith("chunk_") and n.endswith(".pcd")),
                          ["chunk_0000.pcd", "chunk_0001.pcd"])
 
-        with open(os.path.join(self.dir, "index.csv")) as fh:
-            lines = [line.strip() for line in fh if line.strip()]
-        self.assertEqual(lines[0], ",".join(record_core.INDEX_COLUMNS))
-        self.assertEqual(len(lines), 3)
-        row0 = lines[1].split(",")
-        row1 = lines[2].split(",")
-        self.assertEqual(row0[0], "0")
-        self.assertEqual(row0[5], "12")
-        self.assertEqual(row0[6], "3")
-        self.assertEqual(row0[7], "n/a")
-        self.assertEqual(row0[8], "n/a")
-        self.assertEqual(row0[9], "3")
-        self.assertEqual(row0[10], "3")
-        self.assertEqual(row0[11], "complete")
-        self.assertEqual(float(row0[1]), 10.0)
-        self.assertEqual(float(row0[2]), 10.9)
-        self.assertEqual(row1[0], "1")
-        self.assertEqual(float(row1[1]), 11.0)
-        self.assertEqual(float(row1[2]), 11.5)
+        rows = read_all_index(self.dir)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["chunk"], "0")
+        self.assertEqual(rows[0]["points"], "12")
+        self.assertEqual(rows[0]["registered_scans"], "3")
+        self.assertEqual(rows[0]["input_scans"], "0")
+        self.assertEqual(rows[0]["scans_processed"], "n/a")
+        self.assertEqual(rows[0]["dropped_scans"], "n/a")
+        self.assertEqual(rows[0]["imu_samples"], "3")
+        self.assertEqual(rows[0]["odom_samples"], "3")
+        self.assertEqual(rows[0]["status"], "complete")
+        self.assertAlmostEqual(float(rows[0]["chunk_start_s"]), 10.0)
+        self.assertAlmostEqual(float(rows[0]["chunk_end_s"]), 11.0)
+        self.assertEqual(rows[1]["chunk"], "1")
+        self.assertAlmostEqual(float(rows[1]["chunk_start_s"]), 11.0)
 
     def test_close_writes_partial_chunk_at_shutdown(self):
         session = record_core.RecordingSession(self.dir, chunk_seconds=60.0)
@@ -264,10 +294,9 @@ class SessionTests(unittest.TestCase):
         meta, body = read_pcd(os.path.join(self.dir, "chunk_0000.pcd"))
         self.assertEqual(meta["POINTS"], ["3"])
         self.assertEqual(len(body), 48)
-        with open(os.path.join(self.dir, "index.csv")) as fh:
-            row = [line.strip() for line in fh if line.strip()][1].split(",")
-        self.assertEqual(row[11], "aborted")
-        self.assertEqual(row[12], "test shutdown")
+        row = read_all_index(self.dir)[0]
+        self.assertEqual(row["status"], "aborted")
+        self.assertEqual(row["reason"], "test shutdown")
 
     def test_imu_only_chunk_is_empty_but_valid(self):
         session = record_core.RecordingSession(self.dir, chunk_seconds=60.0)
@@ -277,18 +306,17 @@ class SessionTests(unittest.TestCase):
         meta, body = read_pcd(os.path.join(self.dir, "chunk_0000.pcd"))
         self.assertEqual(meta["POINTS"], ["0"])
         self.assertEqual(body, b"")
-        with open(os.path.join(self.dir, "index.csv")) as fh:
-            row = [line.strip() for line in fh if line.strip()][1].split(",")
-        self.assertEqual(row[1], "")   # no LiDAR stamp in this chunk
-        self.assertEqual(row[5], "0")
-        self.assertEqual(row[9], "1")
+        row = read_all_index(self.dir)[0]
+        # With no registered scan the timeline is anchored on the first row.
+        self.assertAlmostEqual(float(row["chunk_start_s"]), 1.0)
+        self.assertEqual(row["points"], "0")
+        self.assertEqual(row["imu_samples"], "1")
 
     def test_health_rows_and_header(self):
         session = record_core.RecordingSession(self.dir)
-        session.add_health((
-            record_core.fmt_float(5.0), "2026-12-15T10:00:00+0000", "12.5",
-            "100", "1000", "10.0", "45.0", "1200", "5.0", "0", "0",
-            "0", "0", "0", "", "10", "200", "10", "1"))
+        row = ["0.0"] * len(record_core.HEALTH_COLUMNS)
+        row[1] = "2026-12-15T10:00:00+0000"
+        session.add_health(tuple(row))
         session.close()
         path = os.path.join(self.dir, "health.csv")
         self.assertTrue(os.path.exists(path))
@@ -314,25 +342,269 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(summary["chunks"], 1)
 
 
-class QueueTests(unittest.TestCase):
-    def test_overflow_is_counted_per_stream(self):
-        queue = record_core.BoundedEventQueue(maxlen=2)
-        self.assertTrue(queue.put("imu", 1))
-        self.assertTrue(queue.put("imu", 2))
-        self.assertFalse(queue.put("cloud", 3))
-        self.assertFalse(queue.put("imu", 4))
+class TimestampChunkingTests(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="record_chunk_")
+        self.dir = os.path.join(self.base, "session")
+
+    def tearDown(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def _cloud(self, session, stamp, count=2):
+        data, fields, point_step, _ = make_cloud(count)
+        return session.add_cloud(stamp, stamp, data, fields, point_step,
+                                 count, 1)
+
+    def test_rows_before_origin_are_buffered_then_flushed(self):
+        session = record_core.RecordingSession(self.dir, chunk_seconds=1.0)
+        # IMU and odometry arrive before the first registered scan.
+        session.add_imu(999.6, 999.6, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        session.add_imu(999.8, 999.8, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        self._cloud(session, 1000.0)
+        summary = session.close()
+        self.assertEqual(summary["chunks"], 1)
+        self.assertEqual(summary["imu_samples"], 2)
+        self.assertEqual(summary["pending_overflow"], 0)
+
+    def test_delayed_row_inside_reorder_window_reaches_its_chunk(self):
+        session = record_core.RecordingSession(
+            self.dir, chunk_seconds=1.0, reorder_seconds=5.0)
+        self._cloud(session, 1000.0)
+        self._cloud(session, 1001.0)              # opens chunk 1
+        # chunk 0 is still open (watermark 1001, reorder 5 s).
+        session.add_imu(1000.5, 1000.5, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        summary = session.close()
+        self.assertEqual(summary["chunks"], 2)
+        self.assertEqual(summary["late_imu"], 0)
+        with open(os.path.join(self.dir, "chunk_0000_imu.csv")) as fh:
+            rows = [line for line in fh if line.strip()][1:]
+        self.assertEqual(len(rows), 1)
+
+    def test_row_beyond_reorder_window_is_late_but_kept(self):
+        session = record_core.RecordingSession(
+            self.dir, chunk_seconds=1.0, reorder_seconds=1.0)
+        self._cloud(session, 1000.0)
+        self._cloud(session, 1010.0)              # chunk 0 closed by watermark
+        session.add_imu(1000.2, 1000.2, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        session.add_odom(1000.3, 1000.3, [0.0] * 13)
+        summary = session.close()
+        self.assertEqual(summary["late_imu"], 1)
+        self.assertEqual(summary["late_odom"], 1)
+        self.assertEqual(summary["imu_samples"], 1)
+        self.assertEqual(summary["odom_samples"], 1)
+
+    def test_chunk_gap_is_counted_not_hidden(self):
+        session = record_core.RecordingSession(self.dir, chunk_seconds=1.0)
+        self._cloud(session, 1000.0)
+        self._cloud(session, 1005.0)              # chunks 1..4 never existed
+        summary = session.close()
+        self.assertEqual(summary["chunks"], 2)
+        self.assertEqual(summary["chunks_skipped"], 4)
+        names = sorted(n for n in os.listdir(self.dir) if n.endswith(".pcd"))
+        self.assertEqual(names, ["chunk_0000.pcd", "chunk_0005.pcd"])
+
+    def test_open_chunk_limit_bounds_open_files(self):
+        session = record_core.RecordingSession(
+            self.dir, chunk_seconds=1.0, reorder_seconds=100.0,
+            max_open_chunks=2)
+        for i in range(5):
+            self._cloud(session, 1000.0 + i)
+        # Only the most recent chunks may still be open.
+        open_tmp = [n for n in os.listdir(self.dir) if n.endswith(".tmp")]
+        self.assertLessEqual(len(open_tmp), 2)
+        session.close()
+
+    def test_input_counter_and_percentage(self):
+        session = record_core.RecordingSession(self.dir, chunk_seconds=1.0)
+        self._cloud(session, 1000.0)
+        for stamp in (1000.1, 1000.2, 1000.3, 1000.4):
+            session.note_input_scan(stamp)
+        self._cloud(session, 1000.5)
+        self._cloud(session, 1000.6)
+        summary = session.close()
+        self.assertEqual(summary["input_scans"], 4)
+        self.assertEqual(summary["registered_scans"], 3)
+        self.assertAlmostEqual(summary["registered_pct"], 75.0)
+        row = read_all_index(self.dir)[0]
+        self.assertEqual(row["input_scans"], "4")
+        self.assertEqual(row["registered_scans"], "3")
+        self.assertEqual(row["registered_pct"], "75.0")
+
+    def test_input_before_origin_is_attributed(self):
+        session = record_core.RecordingSession(self.dir, chunk_seconds=1.0)
+        session.note_input_scan(999.9)
+        self._cloud(session, 1000.0)
+        summary = session.close()
+        self.assertEqual(summary["input_scans"], 1)
+        self.assertEqual(summary["input_unattributed"], 0)
+
+    def test_pending_overflow_is_counted_not_silent(self):
+        session = record_core.RecordingSession(self.dir, chunk_seconds=1.0)
+        old_limit = record_core.RecordingSession.PENDING_LIMIT
+        record_core.RecordingSession.PENDING_LIMIT = 2
+        try:
+            for i in range(5):
+                session.add_imu(999.0 + i * 0.001, 999.0,
+                                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        finally:
+            record_core.RecordingSession.PENDING_LIMIT = old_limit
+        self._cloud(session, 1000.0)
+        summary = session.close()
+        self.assertEqual(summary["pending_overflow"], 3)
+        self.assertTrue(any("overflow" in e for e in summary["errors"]))
+
+
+class MultiStreamQueueTests(unittest.TestCase):
+    def test_independent_capacities_and_overflow(self):
+        queue = record_core.MultiStreamQueue(
+            {"cloud": 1, "imu": 2, "odom": 1})
+        self.assertTrue(queue.put("cloud", "c1"))
+        self.assertTrue(queue.put("imu", "i1"))
+        self.assertTrue(queue.put("imu", "i2"))
+        # Cloud is full: only the cloud counter grows, IMU keeps working.
+        self.assertFalse(queue.put("cloud", "c2"))
+        self.assertTrue(queue.put("odom", "o1"))
         snap = queue.snapshot()
-        self.assertEqual(snap["total_received"], 4)
-        self.assertEqual(snap["total_dropped"], 2)
-        self.assertEqual(snap["dropped"], {"cloud": 1, "imu": 1})
-        self.assertEqual(snap["length"], 2)
-        self.assertEqual(queue.get(0.1), ("imu", 1))
-        self.assertEqual(queue.get(0.1), ("imu", 2))
+        self.assertEqual(snap["dropped"]["cloud"], 1)
+        self.assertEqual(snap["dropped"]["imu"], 0)
+        self.assertEqual(snap["dropped"]["odom"], 0)
+        self.assertEqual(snap["high_water"]["imu"], 2)
+        self.assertEqual(queue.size("imu"), 2)
+        self.assertEqual(queue.size(), 4)
+
+    def test_round_robin_serves_every_stream(self):
+        queue = record_core.MultiStreamQueue(
+            {"cloud": 10, "input": 10, "imu": 10, "odom": 10},
+            order=("cloud", "input", "imu", "odom"))
+        for i in range(3):
+            queue.put("cloud", ("cloud", i))
+            queue.put("imu", ("imu", i))
+            queue.put("odom", ("odom", i))
+        seen = []
+        for _ in range(9):
+            item = queue.get(0.1)
+            self.assertIsNotNone(item)
+            seen.append(item[0])
+        # No stream may be starved: all three appear before any repeats 3 deep.
+        self.assertEqual(sorted(set(seen)), ["cloud", "imu", "odom"])
+        self.assertEqual(len(seen), 9)
+        self.assertIsNone(queue.get(0.05))
 
     def test_close_unblocks_reader(self):
-        queue = record_core.BoundedEventQueue(maxlen=1)
+        queue = record_core.MultiStreamQueue(
+            {"cloud": 1, "imu": 1, "odom": 1})
         queue.close()
         self.assertIsNone(queue.get(0.05))
+
+
+class LagTrackerTests(unittest.TestCase):
+    def test_undefined_until_both_sides_seen(self):
+        lag = record_core.LagTracker()
+        self.assertIsNone(lag.value())
+        lag.note_input(100.0)
+        self.assertIsNone(lag.value())
+        lag.note_registered(99.9)
+        self.assertAlmostEqual(lag.value(), 0.1)
+
+    def test_positive_lag_is_backlog(self):
+        lag = record_core.LagTracker()
+        lag.note_input(100.0)
+        lag.note_registered(99.9)
+        lag.note_input(110.0)          # input advanced, output stalled
+        self.assertAlmostEqual(lag.value(), 10.1)
+
+    def test_backward_jump_resets_pairing(self):
+        lag = record_core.LagTracker()
+        lag.note_input(200.0)
+        lag.note_registered(199.9)
+        lag.note_input(50.0)           # loop / restart
+        self.assertEqual(lag.resets, 1)
+        self.assertIsNone(lag.value())
+        lag.note_registered(50.0)
+        self.assertAlmostEqual(lag.value(), 0.0)
+
+    def test_registered_backward_jump_resets(self):
+        lag = record_core.LagTracker()
+        lag.note_input(100.0)
+        lag.note_registered(99.0)
+        lag.note_registered(50.0)
+        self.assertEqual(lag.resets, 1)
+        self.assertIsNone(lag.value())
+
+    def test_incomparable_clock_domains_are_rejected(self):
+        lag = record_core.LagTracker(max_lag=600.0)
+        lag.note_input(1000.0)
+        lag.note_registered(0.0)
+        self.assertIsNone(lag.value())
+        self.assertEqual(lag.incomparable, 1)
+
+    def test_forward_jump_beyond_max_jump_resets(self):
+        lag = record_core.LagTracker(max_jump=600.0)
+        lag.note_input(100.0)
+        lag.note_registered(99.0)
+        lag.note_input(1000.0)         # 900 s forward: discontinuity
+        self.assertEqual(lag.resets, 1)
+        self.assertIsNone(lag.value())
+
+
+class SummaryTests(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="record_summary_")
+        self.dir = os.path.join(self.base, "session")
+
+    def tearDown(self):
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def test_summary_reports_measured_counters(self):
+        session = record_core.RecordingSession(self.dir, chunk_seconds=60.0)
+        data, fields, point_step, count = make_cloud(2)
+        session.add_cloud(100.0, 100.0, data, fields, point_step, count, 1)
+        session.note_input_scan(100.0)
+        session.note_input_scan(100.1)
+        summary = session.close()
+        for key in ("session_dir", "chunks", "points", "registered_scans",
+                    "input_scans", "registered_pct", "late_imu", "late_odom",
+                    "pending_overflow", "reorder_seconds", "health_samples",
+                    "errors"):
+            self.assertIn(key, summary)
+        self.assertEqual(summary["registered_scans"], 1)
+        self.assertEqual(summary["input_scans"], 2)
+        self.assertAlmostEqual(summary["registered_pct"], 50.0)
+
+
+class StartRecordScriptTests(unittest.TestCase):
+    """Cheap checks on the shell entry point (no ROS, no sensor)."""
+
+    script = os.path.join(ROOT, "scripts", "start_record.sh")
+
+    def _run(self, *args, **kwargs):
+        return subprocess.run(
+            ["bash", self.script] + list(args), cwd=ROOT,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, timeout=60)
+
+    def test_help_lists_new_options(self):
+        result = self._run("--help")
+        self.assertEqual(result.returncode, 0)
+        for token in ("--custommsg", "--pointcloud2", "--queue-imu",
+                      "--queue-odom", "--queue-cloud", "--reorder-seconds",
+                      "--input-format"):
+            self.assertIn(token, result.stdout)
+
+    def test_bad_input_format_is_rejected_before_ros(self):
+        result = self._run("--live", "--input-format", "bogus")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--input-format", result.stderr)
+
+    def test_bad_queue_value_is_rejected(self):
+        result = self._run("--live", "--queue-imu", "abc")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("queue", result.stderr)
+
+    def test_live_without_input_or_replay_is_rejected(self):
+        result = self._run()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--live is required", result.stderr)
 
 
 if __name__ == "__main__":

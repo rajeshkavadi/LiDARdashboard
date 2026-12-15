@@ -182,10 +182,6 @@ if [ -n "$REPLAY_BAG" ]; then
     exit 2
   }
   REPLAY_BAG="$(cd "$(dirname "$REPLAY_BAG")" && pwd)/$(basename "$REPLAY_BAG")"
-  command -v rosbag >/dev/null 2>&1 || {
-    echo "start_record: --replay needs 'rosbag' (ros-melodic-rosbag)" >&2
-    exit 2
-  }
   LIVE=0
 elif [ "$LIVE" != "1" ]; then
   echo "start_record: --live is required (this tool records the physical sensor)." >&2
@@ -343,6 +339,10 @@ for tool in roslaunch roscore rosnode rostopic python2; do
     exit 2
   fi
 done
+if [ -n "$REPLAY_BAG" ] && ! command -v rosbag >/dev/null 2>&1; then
+  echo "start_record: --replay needs 'rosbag' (ros-melodic-rosbag)" >&2
+  exit 2
+fi
 [ -f "$RECORDER" ] || { echo "start_record: recorder missing: $RECORDER" >&2; exit 2; }
 [ -f "$HERE/slam_ws/src/lidar_slam_bridge/launch/$LAUNCH_FILE" ] || {
   echo "start_record: launch file missing: $LAUNCH_FILE" >&2; exit 2; }

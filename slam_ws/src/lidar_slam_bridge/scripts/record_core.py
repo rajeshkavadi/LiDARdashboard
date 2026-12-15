@@ -1029,7 +1029,6 @@ class RecordingSession(object):
         self._index.row(row)
         self._index.flush()
         self.totals["points"] += points
-        self.totals["clouds"] += chunk.cloud_scans
         self.totals["imu"] += chunk.imu_samples
         self.totals["odom"] += chunk.odom_samples
         self.totals["late_imu"] += chunk.late_imu
@@ -1096,6 +1095,9 @@ class RecordingSession(object):
             chunk.lidar_end = stamp
         chunk.pcd.write(packed, count)
         chunk.cloud_scans += 1
+        # Counted when written, not when the chunk closes, so health.csv shows
+        # the live registered/input ratio instead of only finished chunks.
+        self.totals["clouds"] += 1
         self._touch_host(chunk, host_stamp)
         if missing:
             self._note("missing_intensity", {"chunk": chunk.index})

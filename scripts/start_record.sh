@@ -34,6 +34,7 @@
 #   health.csv            1 Hz CPU/mem/temp/freq/disk/queue/topic rates
 #   session.json          machine + backend + format metadata
 #   recording.log         recorder + shell log
+#   final_report.txt      automatic quality report written when the run ends
 #   raw_livox_*.bag       only with --bag
 #
 # Usage:
@@ -729,6 +730,33 @@ csv_sum() {
     END { printf "%d", sum + 0 }' "$1"
 }
 
+write_report() {
+  # final_report.txt: automatic quality checks over the files this run wrote.
+  # Written on every exit path (clean stop or failure) while the session
+  # directory exists.  Never modifies a recording file.
+  local py verdict
+  [ -d "$SESSION" ] || return 0
+  py=""
+  if type lidar_python3 >/dev/null 2>&1; then
+    py="$(lidar_python3 2>/dev/null || true)"
+  fi
+  if [ -z "$py" ] && command -v python3 >/dev/null 2>&1; then
+    py="$(command -v python3)"
+  fi
+  if [ -z "$py" ] || [ ! -f "$HERE/scripts/record_report.py" ]; then
+    log "WARNING: final_report.txt not written (python3 or record_report.py missing)"
+    return 0
+  fi
+  if "$py" "$HERE/scripts/record_report.py" "$SESSION" --write \
+       >/dev/null 2>>"$RECORD_LOG"; then
+    verdict="$(sed -n 's/^result     : *//p' "$SESSION/final_report.txt" 2>/dev/null | head -n 1)"
+    log "report  : $SESSION/final_report.txt"
+    log "verdict : ${verdict:-unknown}"
+  else
+    log "WARNING: final_report.txt could not be written (see log above)"
+  fi
+}
+
 summary() {
   local chunks points scans input imu odom late_imu late_odom pct status_file
   chunks=$(find "$SESSION" -maxdepth 1 -name 'chunk_*.pcd' 2>/dev/null | wc -l | tr -d ' ')
@@ -796,6 +824,7 @@ PY
   else
     log "RESULT  : OK (completed chunks are complete and self-contained)"
   fi
+  write_report
   log "---------------------------------------------------"
   log "files are mode 777 (dirs) / 666 (files); owner $(stat -c '%U' "$SESSION" 2>/dev/null || echo unknown)"
 }
@@ -863,8 +892,8 @@ shutdown_all() {
     kill_tree "$pid" KILL
   done
 
-  finalize_permissions
   summary
+  finalize_permissions
   if [ "$RECORD_FAILED" = "1" ]; then
     exit 1
   fi
@@ -1159,10 +1188,50 @@ if [ "$BAG" = "1" ]; then
   fi
 fi
 
+# Wait for the recorder to open the first chunk, so the "you can move" banner
+# only appears when data is really being written to disk.
+_first_chunk=0
+for _i in $(seq 1 60); do
+  if ls "$SESSION"/chunk_*.pcd.tmp "$SESSION"/chunk_*.pcd >/dev/null 2>&1; then
+    _first_chunk=1
+    break
+  fi
+  kill -0 "$REC_PID" 2>/dev/null || break
+  sleep 0.5
+done
+if [ "$_first_chunk" = "1" ]; then
+  log "=================================================="
+  log " RECORDING STARTED - data is going to disk."
+  log " You can move the sensor now."
+  log " Walk at a steady pace. Do not shake the sensor."
+  log " Press Ctrl+C to stop and finalize the last chunk."
+  log "=================================================="
+else
+  log "WARNING: no chunk file appeared within 30 s; data may not be arriving."
+fi
+unset _i _first_chunk
+
 MIN_FREE_KB="$(awk -v g="$MIN_FREE_GB" 'BEGIN{printf "%d", g*1024*1024}')"
-log "recording; Ctrl+C to stop and finalize the current chunk"
 log "disk watchdog: stop below ${MIN_FREE_GB} GB free"
 
+# Last value of one health.csv column (empty when unavailable).
+health_field() {
+  awk -F, -v name="$1" '
+    NR == 1 { for (i = 1; i <= NF; i++) if ($i == name) col = i; next }
+    col && NF >= col { last = $col }
+    END { if (last != "") print last }' "$SESSION/health.csv" 2>/dev/null
+}
+
+_warn_drops=""
+_warn_lag="0"
+_warn_disk="0"
+_warn_temp="0"
+_warn_resets=""
+_warn_skip=""
+_warn_buf=""
+_zero_in=0
+_zero_cloud=0
+_zero_imu=0
 _last_report=0
 while :; do
   if ! kill -0 "$REC_PID" 2>/dev/null; then
@@ -1187,14 +1256,121 @@ while :; do
     RECORD_FAILED=1
     break
   fi
+  if [ -n "$_free_kb" ] && [ "$_free_kb" -lt $((MIN_FREE_KB * 2)) ]; then
+    if [ "$_warn_disk" != "1" ]; then
+      _warn_disk=1
+      log "WARNING: low disk space: $((_free_kb / 1024 / 1024)) GB free; recording stops below ${MIN_FREE_GB} GB."
+    fi
+  elif [ "$_warn_disk" = "1" ]; then
+    _warn_disk=0
+  fi
+
+  # Health-based warnings (edge-triggered: one line when a problem starts).
+  if [ -f "$SESSION/health.csv" ]; then
+    _h_ov="$(health_field queue_overflow_total)"
+    if [ -n "$_h_ov" ] && [ "$_h_ov" -gt 0 ] 2>/dev/null && [ "$_h_ov" != "$_warn_drops" ]; then
+      _warn_drops="$_h_ov"
+      log "WARNING: recorder queue overflow: $_h_ov message(s) dropped so far (cloud $(health_field dropped_cloud), imu $(health_field dropped_imu), odom $(health_field dropped_odom))."
+      log "WARNING: data is missing from the session; raise --queue-size or reduce the load."
+    fi
+
+    _h_in="$(health_field input_hz)"
+    if [ "${_h_in:-}" = "0" ]; then
+      _zero_in=$((_zero_in + 1))
+      if [ "$_zero_in" = "3" ]; then
+        log "WARNING: no LiDAR frames are arriving (input 0 Hz for ~15 s). Check sensor power, cable and the driver ($SESSION/driver.log)."
+      fi
+    else
+      if [ "$_zero_in" -ge 3 ]; then log "NOTICE: LiDAR input is back"; fi
+      _zero_in=0
+    fi
+
+    _h_cl="$(health_field cloud_hz)"
+    if [ "${_h_cl:-}" = "0" ]; then
+      _zero_cloud=$((_zero_cloud + 1))
+      if [ "$_zero_cloud" = "3" ]; then
+        log "WARNING: FAST-LIO2 is not publishing registered scans (0 Hz for ~15 s). See $SESSION/slam.log."
+      fi
+    else
+      if [ "$_zero_cloud" -ge 3 ]; then log "NOTICE: registered scans are flowing again"; fi
+      _zero_cloud=0
+    fi
+
+    _h_im="$(health_field imu_hz)"
+    if [ "${_h_im:-}" = "0" ]; then
+      _zero_imu=$((_zero_imu + 1))
+      if [ "$_zero_imu" = "3" ]; then
+        log "WARNING: no IMU data is arriving (0 Hz for ~15 s). FAST-LIO2 needs the IMU."
+      fi
+    else
+      if [ "$_zero_imu" -ge 3 ]; then log "NOTICE: IMU data is flowing again"; fi
+      _zero_imu=0
+    fi
+
+    _h_lag="$(health_field fastlio_lag_s)"
+    _h_lagv="$(health_field lag_valid)"
+    if [ "${_h_lagv:-}" = "1" ] && [ -n "${_h_lag:-}" ]; then
+      if awk -v v="$_h_lag" 'BEGIN{exit !(v > 0.5)}'; then
+        if [ "$_warn_lag" != "1" ]; then
+          _warn_lag=1
+          log "WARNING: FAST-LIO2 is falling behind the input by ${_h_lag} s."
+          log "WARNING: the scan backlog is growing; the map will lag behind real time."
+        fi
+      elif awk -v v="$_h_lag" 'BEGIN{exit !(v < 0.2)}'; then
+        if [ "$_warn_lag" = "1" ]; then
+          _warn_lag=0
+          log "NOTICE: FAST-LIO2 is keeping up with the input again (lag ${_h_lag} s)."
+        fi
+      fi
+    fi
+
+    _h_res="$(health_field lag_resets)"
+    if [ -n "$_h_res" ] && [ "$_h_res" != "$_warn_resets" ]; then
+      if [ -n "$_warn_resets" ]; then
+        log "WARNING: LiDAR timestamps jumped (lag resets now $_h_res); the data may have a time discontinuity."
+      fi
+      _warn_resets="$_h_res"
+    fi
+
+    _h_skip="$(health_field fastlio_skip_events)"
+    _h_buf="$(health_field fastlio_buffer_drops)"
+    if [ -n "$_h_skip" ] && [ "$_h_skip" != "$_warn_skip" ] && [ -n "$_warn_skip" ]; then
+      if [ "$_h_skip" -gt "$_warn_skip" ] && [ "$_h_skip" -gt 1 ]; then
+        log "WARNING: FAST-LIO2 skipped $_h_skip scan(s) ('No point, skip this scan'); the PCD is missing those scans."
+      fi
+    fi
+    if [ -n "$_h_buf" ] && [ "$_h_buf" != "$_warn_buf" ] && [ -n "$_warn_buf" ]; then
+      if [ "$_h_buf" -gt "$_warn_buf" ]; then
+        log "WARNING: FAST-LIO2 input buffer overflowed: $_h_buf scan(s) dropped."
+      fi
+    fi
+    if [ -n "$_h_skip" ]; then _warn_skip="$_h_skip"; fi
+    if [ -n "$_h_buf" ]; then _warn_buf="$_h_buf"; fi
+
+    _h_temp="$(health_field cpu_temp_c)"
+    if [ -n "$_h_temp" ] && awk -v v="$_h_temp" 'BEGIN{exit !(v > 80)}'; then
+      if [ "$_warn_temp" != "1" ]; then
+        _warn_temp=1
+        log "WARNING: CPU temperature is ${_h_temp} C (over 80 C). The board may throttle and drop frames."
+      fi
+    elif [ "$_warn_temp" = "1" ] && [ -n "$_h_temp" ]; then
+      _warn_temp=0
+      log "NOTICE: CPU temperature is back to ${_h_temp} C."
+    fi
+    unset _h_ov _h_in _h_cl _h_im _h_lag _h_lagv _h_res _h_skip _h_buf _h_temp
+  fi
+
   _now="$(date +%s)"
   if [ $((_now - _last_report)) -ge 30 ]; then
     _last_report="$_now"
     _chunks="$(find "$SESSION" -maxdepth 1 -name 'chunk_*.pcd' 2>/dev/null | wc -l | tr -d ' ')"
     _closed="$(find "$SESSION" -maxdepth 1 -name 'chunk_*.pcd.tmp' 2>/dev/null | wc -l | tr -d ' ')"
-    log "progress: ${_chunks} completed chunk(s), ${_closed} open, $((_free_kb / 1024 / 1024)) GB free"
+    _reg="$(health_field registered_scans_total)"
+    _inp="$(health_field input_scans_total)"
+    _lag="$(health_field fastlio_lag_s)"
+    log "progress: ${_chunks} completed chunk(s), ${_closed} open, $((_free_kb / 1024 / 1024)) GB free, scans ${_reg:-0}/${_inp:-0}, lag ${_lag:-?} s"
   fi
-  unset _free_kb _now _chunks _closed
+  unset _free_kb _now _chunks _closed _reg _inp _lag
   sleep 5
 done
 

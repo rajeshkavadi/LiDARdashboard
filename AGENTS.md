@@ -4073,3 +4073,99 @@ power-mode change. Nothing committed or pushed.
   and the input counter at scan start, so in a 10 s boundary window one scan
   can straddle. Whole-session totals are 100 %.
 * `scans_processed`/`dropped_scans` remain `n/a` by design (not observable).
+
+---
+
+# 2026-12-15 (latest) — live messages + `final_report.txt`, Nano live test PASS, timestamp semantics
+
+## Commit state (laptop `~/rviz_web_app`, branch `main`)
+
+- `6207e3e` "15.3 live recording messages, warnings and final_report.txt" is
+  **local HEAD, ahead of `origin/main` by 1** (pushed failed earlier:
+  `fatal: could not read Username for 'https://github.com'` — no credential
+  helper / `gh`). `ed035c7` "nano test done" is the parent. Working tree only
+  shows `M slam_ws/src/FAST_LIO` (Release-build fix, not committed here).
+- Nano repo `~/sayooj/LiDARdashboard` already reported `main @ 6207e3e7729d`
+  in its recording session metadata, so the Nano has the same commit.
+
+## What `6207e3e` contains
+
+- `scripts/start_record.sh`
+  - prints the banner only after the first chunk file exists:
+    `RECORDING STARTED - data is going to disk. You can move the sensor now...`
+  - 30 s progress line includes scans (`registered/input`) and FAST-LIO2 lag;
+  - edge-triggered warnings: queue overflow, 0 Hz input/cloud/IMU, lag > 0.5 s,
+    lag resets, FAST-LIO2 skips/buffer drops, CPU > 80 °C, low disk;
+  - `summary()` calls `write_report()` (via `lidar_python3` or `python3`).
+- `scripts/record_report.py` (new, Python 3, no deps): writes
+  `final_report.txt` into the session dir (`--write`). Contains header/verdict,
+  CHECKS table (PASS/WARN/FAIL/INFO), DETAILS, PER CHUNK table and
+  `HOW TO READ THIS REPORT`. Rates = median of non-zero 1 Hz health samples.
+  Verdict = FAIL if any FAIL, else WARN if any WARN, else PASS.
+- `tests/test_record_report.py` (new, 5 tests). Total recording tests
+  `tests.test_record_report tests.test_record_session` → **46 OK**.
+- Replay check (50 s, 20 s chunks): banner shown, report PASS.
+- A laptop live session (`~/sayooj/sensor_recording/2026-12-15/18-41-56`,
+  4 chunks, 13,401,345 pts, 2311/2312 scans 99.96 %) got `final_report.txt`
+  PASS.
+
+## Nano live test (new Nano IP `192.168.1.105`, user `nvidia` / `nvidia`)
+
+- SSH: `sshpass -p nvidia ssh nvidia@192.168.1.105`; repo
+  `~/sayooj/LiDARdashboard`; repo had `6207e3e`; `eth0` `10.77.77.5/24`,
+  sensor `10.77.77.193` reachable; power mode MAXN.
+- First attempt `14-20-40` produced **no chunks**: user pressed Ctrl+C at
+  14:21:11 after ~12 s idle wait (driver config OK at 14:20:59). Not a bug:
+  the driver needed ~100 s after power-up before first LiDAR frames
+  (`eth0` link came up 14:20:42). Wait loop prints "(up to 90s)" but really
+  runs up to ~4 min (90 iterations of `timeout 2 rostopic echo` + sleep).
+  A future fix could correct that text; not changed.
+- Successful session `~/sayooj/sensor_recording/2026-12-15/14-23-33`
+  (`--nano --live`, stopped by user Ctrl+C at 14:28:27, 160.9 s):
+  `final_report.txt` = **PASS**, status complete, 0 errors.
+  - 3 chunks, 6,347,798 pts; PCD header `POINTS` == body size for all 3;
+    CSV row counts == index; timestamps monotonic; 0 skipped chunks.
+  - 1,598 input scans, 1,599 registered (100.06 %, normal scan-start vs
+    scan-end stamping), LiDAR 10.00 Hz, FAST-LIO2 10.00 Hz, odom 10.00 Hz,
+    IMU 201 Hz, max IMU gap 0.006 s.
+  - Queue drops 0 (cloud/imu/odom/input), late rows 0/0, queue maxima
+    4/98/4 out of 20/4000/400.
+  - FAST-LIO2 lag steady -0.10 s, max 0.00 s, 160 valid, 0 resets; events
+    skip=1 buf=0 loop=0.
+  - Disk 13.0 GB free end, CPU temp 50 °C peak, CPU 88 % peak / 68 % mean,
+    mem 59 %; FAST-LIO2 release from `~/mx_ws`, `livox_ros_driver2`, MAXN.
+- Known cosmetic bug seen in the log: `WARNING: no chunk file appeared within
+  30 s` fired even though chunk 0 opened at 14:25:46 (same second as recorder
+  start). The check runs before it notices the new file. Not fixed.
+
+## Definitions confirmed with user (report fields)
+
+- **Queue drops**: recorder keeps incoming messages in bounded per-topic
+  queues (cloud/imu/odom/input). When a queue is full the oldest message is
+  removed and counted as a drop → lost scan/IMU samples. 0 is required.
+- **FAST-LIO2 lag**: latest raw LiDAR input header stamp minus latest
+  `/cloud_registered` header stamp (same sensor/bag clock). Steady ≈ -0.10 s
+  is normal because input is stamped at scan start and FAST-LIO2 stamps the
+  registered cloud at scan end (scan takes ~0.1 s). Positive growing lag =
+  FAST-LIO2 cannot keep up.
+
+## IMU/odometry CSV timestamp columns (verified on Nano)
+
+- `stamp_ros_s` = `msg.header.stamp` from the LiDAR driver. On the Mid-360
+  without GPS/PTP sync (`time_type == kTimestampTypeNoSync`),
+  `livox_ros_driver2/src/comm/pub_handler.cpp::GetEthPacketTimestamp` returns
+  `std::chrono::high_resolution_clock::now()` — i.e. the **Nano OS clock at
+  packet receive**. It is NOT a Livox internal clock. The LiDAR point cloud
+  base time is the same receive-stamp; per-point offsets are relative.
+- `host_stamp_s` = `rospy.get_time()` when the recorder callback receives the
+  message (wall clock; ROS clock is wall clock, `/use_sim_time` is false).
+- So both columns are the Nano OS epoch time and differ only by the
+  driver→ROS→recorder transport delay (~1–2 ms; first session row:
+  `stamp_ros_s` 1797324946.92685 vs `host_stamp_s` 1797324946.92861).
+- Values are Unix epoch seconds: `1797324946.927` = 2026-12-15 14:25:46 IST.
+  `health.csv` has an `iso_time` column for readable time; convert with
+  `date -d @<stamp>`.
+
+## Next
+
+- User has "a big task" pending; no work started yet.

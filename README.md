@@ -92,6 +92,7 @@ venv cannot break `roscore`/`rosbag`/`rospy`.
 | `scripts/start_live.sh` | Livox driver + network setup for the physical sensor. |
 | `tools/eval_dsm.py` | Offline DSM quality evaluation (§10). |
 | `tools/bench_converter.py`, `tools/bench_voxel.py` | Micro-benchmarks (§10). |
+| `tools/sbas_status.py` | GNSS satellites, C/N0 and SBAS status from gpsd — no root (§13). |
 | `patches/fast_lio_release.patch` | Tracked FAST-LIO2 Release patch (§5). |
 
 ---
@@ -640,3 +641,180 @@ failed GeoTIFF write instead of failing silently.
   a cell is geometrically correct, only that it is where the sensor could see
   it. Use `plane.below_1m_pct` and `ground_like_p90` for surface quality.
 * Absolute DSM accuracy remains unverified (no survey/GNSS reference).
+
+---
+
+## 13. GPS / GNSS — satellites, signal strength and SBAS
+
+Notes from the 2026-12-16 u-blox 7 check. Full measurements, raw output and the
+complete investigation are in **`sbas.md`**. This section is the "what do I
+type" version.
+
+**Receiver in use:** `1546:01a7` u-blox 7 on `/dev/ttyACM0`
+(SW `1.00 (59842)`, HW `00070000`, PROTVER `14.00`, capabilities
+`GPS;SBAS;GLO;QZSS`). Ask any u-blox who it is with:
+
+```bash
+gpsctl -i -t /dev/ttyACM0
+```
+
+### 13.1 Start gpsd correctly first
+
+gpsd only takes a port from a udev hotplug event. If gpsd was restarted while
+the receiver was already plugged in, it comes up with **no device** and every
+client sees an empty satellite list:
+
+```bash
+sudo gpsdctl add /dev/ttyACM0            # attach the existing port now
+gpspipe -w | grep -m1 '"class":"DEVICE"' # must list /dev/ttyACM0
+```
+
+Make it survive restarts (recommended):
+
+```bash
+sudo sed -i 's|^DEVICES=""|DEVICES="/dev/ttyACM0"|' /etc/default/gpsd
+sudo systemctl restart gpsd
+```
+
+### 13.2 Satellites, signal strength, SBAS — one command
+
+```bash
+python3 tools/sbas_status.py            # ~4 s, no root needed
+python3 tools/sbas_status.py --seconds 15
+```
+
+It reads gpsd's JSON (`SKY`, `TPV`) and the NMEA stream, and prints:
+
+| Printed | Meaning |
+| --- | --- |
+| `satellites: N in view, M used` | total tracked vs. actually in the solution |
+| `snr` column | **C/N0 in dB-Hz** (the NMEA `GSV` SNR field) — signal strength |
+| `used` column | yes/no — contributing to the fix |
+| `SBAS: <operator>` | PRN decoded to operator + satellite + orbital slot |
+| `GGA fix quality` | `1` autonomous, **`2` SBAS/DGPS corrections applied**, `4`/`5` RTK |
+
+Stock alternatives, if you prefer no script:
+
+```bash
+gpsmon                                   # TUI; SKY pane has el/az/SS/Used
+cgps -s                                  # same data, curses
+gpspipe -w | grep '"class":"SKY"' | tail -1
+```
+
+Raw NMEA straight from the receiver (root or `dialout`; stop gpsd first):
+
+```bash
+sudo systemctl stop gpsd.socket gpsd
+sudo cat /dev/ttyACM0 | grep -E 'GSV|GGA' | head
+sudo systemctl start gpsd
+```
+
+```text
+$GPGSV,3,3,10,30,66,001,40,42,19,099,40*74
+                      ^PRN ^el ^az ^snr   <- PRN 42 = SBAS PRN 129 (NMEA adds 87)
+```
+
+### 13.3 Which SBAS is that? (PRN → operator)
+
+SBAS satellites live in the PRN range 120–158, so any PRN above 32 in the
+satellite list is an augmentation satellite:
+
+| PRN | System | Satellite / slot |
+| --- | --- | --- |
+| **127 / 128 / 132** | **GAGAN (India)** | GSAT-8 55 °E, GSAT-10 83 °E, GSAT-15 93.5 °E |
+| 129 / 137 / 139 | MSAS (Japan) | QZS-6 90.5 °E, QZS-3 127 °E, QZS-7 175 °W |
+| 131 / 133 / 135 / 138 | WAAS (USA) | 117 °W, 129 °W, 125 °W, 107.3 °W |
+| 120 / 121 / 123 / 126 / 136 | EGNOS (Europe) | 5 °W … 64 °E |
+| 122 / 124 | SPAN (AU/NZ) | 143.5 °E, 178 °E |
+| 130 | BDSBAS (China) | 140 °E |
+| 134 | KASS (Korea) | 91.5 °E |
+
+The **authoritative** system identifier is the `sys` byte of `UBX-NAV-SBAS`
+(`0`=WAAS, `1`=EGNOS, `2`=MSAS, `16`=GPS). `ubxtool` does **not** exist on
+Ubuntu 18.04 (gpsd 3.17), so use u-center, or the raw UBX poll in `sbas.md` §9.
+For a Japanese GAGAN-less fix such as the one measured here, `sys` reads `2`.
+
+### 13.4 Why does it lock MSAS (PRN 129) and not GAGAN?
+
+This receiver was tracking SBAS PRN 129 at 19 ° el / 099 ° az / 40 dB-Hz with
+`GGA` quality `1`, i.e. **tracking but not applying corrections**. GAGAN's own
+PRNs were never seen. Reasons, most likely first:
+
+1. **GAGAN is not on u-blox 7's validated list.** The u-blox 7 datasheet lists
+   *WAAS, EGNOS, MSAS* only; the protocol spec calls GAGAN *"in test mode …
+   being tested and planned"*. The engine can decode it, but nothing promises it.
+2. **Test-mode (MT 0) messages.** GAGAN has historically been flagged as a test
+   signal. u-blox discards SBAS satellites that broadcast MT 0 unless
+   **`CFG-SBAS` "use test mode" is enabled** — the single most common reason
+   older u-blox 6/7 units "never see GAGAN".
+3. **Only three SBAS channels + default PRN mask.** The engine latched onto the
+   first usable SBAS it found and never scanned 127/128/132. The PRN mask has to
+   be set explicitly.
+4. **It is not a visibility problem.** From Hyderabad the GAGAN GEOs sit 60–70 °
+   above the horizon; the satellite it did track is only 19 ° up.
+5. A tracked GEO whose correction service area is Japan cannot legally be used
+   over India, so even a "locked" PRN 129 would be ignored for the fix.
+
+Force GAGAN with the mask and test-mode flag set:
+
+```bash
+sudo systemctl stop gpsd.socket gpsd
+# u-center: View -> Configuration view -> SBAS
+#   [x] Enable SBAS   [x] Use test mode
+#   [x] Apply SBAS corrections   [x] Use SBAS integrity
+#   PRN mask: 127, 128, 132     (clear the others)   -> Send
+sudo systemctl start gpsd && sudo gpsdctl add /dev/ttyACM0
+python3 tools/sbas_status.py            # expect PRN 127/128/132 and quality 2
+```
+
+Without u-center (root, gpsd stopped) — read the current config, edit the mask,
+write it back:
+
+```bash
+sudo python3 - <<'EOF'
+import serial, time
+def frame(c, m, p=b""):
+    b = bytes([c, m]) + len(p).to_bytes(2, "little") + p
+    a = k = 0
+    for x in b:
+        a = (a + x) & 0xFF; k = (k + a) & 0xFF
+    return b"\xb5\x62" + b + bytes([a, k])
+s = serial.Serial("/dev/ttyACM0", 57600, timeout=2)
+s.write(frame(0x06, 0x32)); time.sleep(1)          # poll CFG-SBAS
+cur = s.read(64)
+print("current:", cur.hex())                        # mode/usage/maxSBAS/scanmode1/2
+# enable + test mode, corrections + integrity, mask = GAGAN 127/128/132
+mask1 = (1 << (127 - 120)) | (1 << (128 - 120)) | (1 << (132 - 120))
+payload = bytes([0x03, 0x07, 0x00]) + mask1.to_bytes(4, "little") + b"\x00\x00\x00\x00"
+s.write(frame(0x06, 0x32, payload)); time.sleep(1)  # write CFG-SBAS
+s.write(frame(0x06, 0x32)); time.sleep(1)
+print("now    :", s.read(64).hex())
+EOF
+```
+
+Then let it run **≥ 10 minutes** with a clear sky view: a full SBAS correction
+set takes that long to download, and `GGA` quality only flips to `2` once it is
+in use.
+
+### 13.5 Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `no SKY report from gpsd yet` | gpsd has no device attached | `sudo gpsdctl add /dev/ttyACM0` (§13.1) |
+| `?DEVICES;` → `"devices":[]` | same — gpsd started after the port existed | same, or replug the receiver |
+| Satellite table but **no** `GGA fix quality` line | module left in UBX/binary mode | `sudo systemctl stop gpsd.socket gpsd; sudo gpsctl -f -n /dev/ttyACM0; sudo systemctl start gpsd` |
+| SBAS PRN present, quality stays `1` | wrong-region GEO, `usage` not set, or correction set still downloading | §13.4, then wait ≥ 10 min outdoors |
+| gpsd answers `?VERSION;` but nothing else | daemon wedged on a dead fd (happens if the receiver re-enumerates) | `sudo systemctl restart gpsd` |
+
+### 13.6 What SBAS can and cannot do here
+
+* SBAS buys roughly **1–2 m** (u-blox 7 datasheet: 2.5 m autonomous → 2.0 m
+  SBAS). It is a small free bonus, not a georeferencing solution.
+* **This receiver cannot do RTK or PPK**: u-blox 7 has no raw carrier-phase
+  output (`UBX-RXM-RAWX`) and no RTK engine. cm-level absolute accuracy for the
+  DSM needs a different receiver (u-blox M8P / F9P + base station or NTRIP/PPK).
+* Nothing in the pipeline has to change: `recording_scripts/record_sensors.sh`
+  records the raw NMEA stream, so a corrected fix simply arrives with `GGA`
+  quality `2` and slightly better numbers.
+* Absolute DSM accuracy in §12 stays **unverified** either way — SBAS is not a
+  survey reference.

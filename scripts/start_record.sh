@@ -89,6 +89,13 @@
 #                             It runs automatically after a clean --live stop
 #                             when GPS was recorded; a DSM failure never fails
 #                             the recording.
+#   --deg <degrees>           compass heading of the LiDAR forward direction,
+#                             degrees clockwise from true north (0=north,
+#                             90=east, 270=west), e.g. --deg=270 or
+#                             --deg=270degree.  Passed to post_record_dsm.py;
+#                             use it for stationary sessions where the sensor
+#                             cannot move and GPS cannot recover the heading.
+#                             It overrides the GPS/SLAM heading fit.
 #   --replay <bag>            VALIDATION ONLY: feed /livox/lidar and /livox/imu
 #                             from a bag instead of the physical sensor, so the
 #                             whole recording path can be tested without
@@ -117,6 +124,7 @@
 #   RECORD_NO_WEB          1 = same as --no-web
 #   RECORD_NO_GPS          1 = same as --no-gps
 #   RECORD_POST_DSM        0 = same as --no-dsm (default 1)
+#   RECORD_DEG             degrees clockwise from north (same as --deg)
 #   LIDAR_POST_PYTHON3     Python 3 interpreter for post_record_dsm.py (must
 #                          import numpy and tifffile; auto-detected by default)
 #   GPSD_HOST / GPSD_PORT  gpsd address (default localhost / 2947)
@@ -155,6 +163,7 @@ MIN_FREE_GB="${RECORD_MIN_FREE_GB:-1.0}"
 NO_WEB="${RECORD_NO_WEB:-0}"
 NO_GPS="${RECORD_NO_GPS:-0}"
 POST_DSM="${RECORD_POST_DSM:-1}"
+POST_DEG="${RECORD_DEG:-}"
 WEB_PORT="${LIDAR_WEB_PORT:-5000}"
 WEB_HOST="${LIDAR_WEB_HOST:-0.0.0.0}"
 INGEST_PORT="${LIDAR_INGEST_PORT:-8765}"
@@ -204,6 +213,8 @@ while [ $# -gt 0 ]; do
     --no-web) NO_WEB=1 ;;
     --no-gps) NO_GPS=1 ;;
     --no-dsm) POST_DSM=0 ;;
+    --deg) need_value "$@"; POST_DEG="$2"; shift ;;
+    --deg=*) POST_DEG="${1#*=}" ;;
     --replay) need_value "$@"; REPLAY_BAG="$2"; shift ;;
     --replay=*) REPLAY_BAG="${1#*=}" ;;
     -h|--help) usage; exit 0 ;;
@@ -235,6 +246,23 @@ elif [ "$LIVE" != "1" ]; then
   echo "start_record: without a sensor, use --replay <bag> for a validation run," >&2
   echo "start_record: or ./scripts/start_all.sh <bag> for the dashboard replay." >&2
   exit 2
+fi
+
+# --deg accepts a number with an optional degree suffix (270, 270degree, 270°).
+if [ -n "$POST_DEG" ]; then
+  _deg="${POST_DEG//[[:space:]]/}"
+  case "${_deg,,}" in
+    *degrees) _deg="${_deg:0:${#_deg}-7}" ;;
+    *degree)  _deg="${_deg:0:${#_deg}-6}" ;;
+    *deg)     _deg="${_deg:0:${#_deg}-3}" ;;
+    *°)       _deg="${_deg%°}" ;;
+  esac
+  if [[ ! "$_deg" =~ ^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
+    echo "start_record: invalid --deg value: $POST_DEG (expected e.g. 270 or 270degree)" >&2
+    exit 2
+  fi
+  POST_DEG="$_deg"
+  unset _deg
 fi
 
 # Numeric validation (bash integer/float check without bc).
@@ -921,7 +949,12 @@ run_post_dsm() {
   # post_record_dsm.py writes <session>/dsm_geo.log itself; its stdout/stderr
   # are appended to recording.log as well so early interpreter errors are kept.
   local rc=0
-  "$py" "$POST_DSM_SCRIPT" "$SESSION" >>"$SESSION/recording.log" 2>&1 || rc=$?
+  local deg_args=()
+  if [ -n "$POST_DEG" ]; then
+    deg_args=(--deg "$POST_DEG")
+    log "dsm: manual heading --deg $POST_DEG (LiDAR forward clockwise from north)"
+  fi
+  "$py" "$POST_DSM_SCRIPT" "$SESSION" "${deg_args[@]}" >>"$SESSION/recording.log" 2>&1 || rc=$?
   if [ "$rc" -eq 0 ] && [ -f "$SESSION/dsm_geo.tif" ]; then
     local bytes
     bytes=$(stat -c %s "$SESSION/dsm_geo.tif" 2>/dev/null || echo 0)

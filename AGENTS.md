@@ -4691,3 +4691,81 @@ near `(0, 0)` and the citation `LOCAL SLAM map frame; X/Y are metres from the
 map origin`. The PNG previews print the EPSG and georef mode on the image and
 embed them as `tEXt` chunks, but a PNG has no geotransform and is a preview
 only.
+
+---
+
+# 2026-12-17 (later still) — manual heading `--deg` for stationary georeferenced DSM
+
+## Goal and semantics
+
+For stationary applications the LiDAR cannot move, so GPS/SLAM motion cannot
+recover the map heading and `post_record_dsm.py` falls back to `anchor_only`
+(map +X = east, +Y = north).  New option `--deg` lets the user state the
+heading explicitly:
+
+- `--deg D` is the **compass heading of the LiDAR forward (SLAM map +X)
+  direction, degrees clockwise from true north** (0 = north, 90 = east,
+  180 = south, 270 = west).
+- Suffixes are accepted: `270`, `270degree`, `270 degrees`, `270deg`, `270°`;
+  negative and >360 values are normalised modulo 360.
+- Rotation matrix from SLAM (x, y) to UTM (easting, northing):
+  R = [[sin A, -cos A], [cos A, sin A]].  Map +X maps to heading A, map +Y
+  (LiDAR left) maps to A - 90.  The map stays anchored at the median matched
+  GPS fix (same anchor as `anchor_only`); vertical offset and UTM zone are
+  unchanged.
+- It overrides both the GPS/SLAM trajectory fit and the anchor-only default
+  whenever supplied.  `--deg=90` reproduces the old default exactly
+  (byte-identical GeoTIFF verified).
+
+## Files changed
+
+- `tools/post_record_dsm.py`
+  - new `parse_deg_value`, `manual_heading_matrix`, CLI `--deg`;
+  - `georeference()` manual-heading branch: `georeferencing.mode =
+    "manual_heading"`, `quality = "manual"`, `rotation_deg = 90 - A`
+    (normalised to (-180, 180]), `heading_deg_from_north = A`,
+    `heading_source = "manual (--deg)"`, `heading_convention`,
+    `trajectory_fit_mode` / `trajectory_fit_fallback_reason` kept for
+    diagnostics, explicit warning in `warnings` and note in JSON;
+  - JSON `parameters.deg_heading`; preview metadata carries
+    `heading_deg_from_north` / `heading_source`; PNG headline shows
+    `GEOREF: MANUAL HEADING | LIDAR FWD <A> DEG CW FROM N`;
+  - module docstring and `--help` updated.
+- `scripts/start_record.sh`
+  - new `--deg <value>` / `--deg=<value>` (and `RECORD_DEG` env); early
+    validation accepts the same suffix forms; forwards `--deg` to
+    `post_record_dsm.py` in the automatic shutdown step; usage/help updated.
+- `AGENTS.md` — this section.
+
+## Commands
+
+```bash
+# field run: stationary LiDAR, forward direction faces 270 deg clockwise from north
+sudo ./scripts/start_record.sh --nano --live --deg=270degree
+
+# manual re-processing of a finished session with an explicit heading
+python3 tools/post_record_dsm.py <session_dir> --deg=270degree
+
+# equivalent env for the automatic path
+RECORD_DEG=270 sudo ./scripts/start_record.sh --nano --live
+```
+
+## Verification (Nano, session `2026-12-17/11-35-40`, 11 chunks)
+
+- `python3 -m py_compile tools/post_record_dsm.py` and
+  `bash -n scripts/start_record.sh` clean on laptop and Nano.
+- Local parser/matrix checks: accepted forms above, invalid strings rejected;
+  R(0) maps +X to north, R(90) identity, R(180) +X south, R(270) +X west.
+- Start-script validation: `--deg=abc` exits 2 with
+  `invalid --deg value: abc`; `--deg=270degree` passes validation.
+- Nano real-session runs (manual, test prefixes, removed afterwards):
+  - `--deg=90`: `mode=manual_heading quality=manual rotation=0.000`,
+    origin E 228854.5 N 1933264.0; GeoTIFF md5 `89c7d057...` **identical** to
+    the existing anchor-only `dsm_geo.tif`;
+  - `--deg=270degree`: `rotation=180.000 deg`, heading 270, origin
+    E 228853.0 N 1933264.5, same 4,384 valid cells, elevation
+    547.268..559.150 m MSL, EPSG:32644; PNG previews written with the manual
+    heading headline.
+- Not tested: a full live recording with `--deg` through the automatic
+  `start_record.sh` shutdown path (no sensor attached during this check); the
+  forwarding code is the same invocation used for `--deg` in `run_post_dsm`.

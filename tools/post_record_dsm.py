@@ -30,6 +30,11 @@ Pipeline (NumPy only; no PDAL, no SMRF, no ground classification):
            the map at the median GPS fix.  Map +X then points east and +Y north;
            the true heading cannot be recovered from GPS without motion and is
            reported as assumed (georeferencing quality "approximate").
+         - manual heading: --deg <degrees> states the compass heading of the
+           LiDAR forward (map +X) direction, clockwise from true north
+           (0=N, 90=E, 270=W).  Used for stationary sessions where the sensor
+           cannot be moved; overrides the trajectory fit and anchor-only
+           default.  The map stays anchored at the median GPS fix.
     5. rotate/resample the cell grid onto a north-up UTM raster and write the
        GeoTIFF with standard ModelPixelScale / ModelTiepoint / GeoKey tags.
 
@@ -50,6 +55,7 @@ import glob
 import json
 import math
 import os
+import re
 import struct
 import sys
 import time
@@ -364,6 +370,43 @@ def fit_rigid_2d(src, dst):
     scale_hint = (num / denom) if denom > 1e-12 else 1.0
     angle = math.degrees(math.atan2(r[1, 0], r[0, 0]))
     return r, t, scale_hint, angle
+
+
+_DEG_ARG_RE = re.compile(
+    r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:°|deg(?:ree)?s?)?\s*$",
+    re.IGNORECASE)
+
+
+def parse_deg_value(text):
+    """Parse --deg: degrees clockwise from north, optional suffix.
+
+    Accepted forms: 270, 270.0, +270, -90, 270deg, 270degree, 270 degrees, 270°.
+    """
+    if isinstance(text, (int, float)):
+        value = float(text)
+    else:
+        match = _DEG_ARG_RE.match(str(text))
+        if not match:
+            raise argparse.ArgumentTypeError(
+                "invalid --deg value %r: expected degrees such as 270 or "
+                "270degree" % (text,))
+        value = float(match.group(1))
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError("--deg must be a finite number")
+    return value % 360.0
+
+
+def manual_heading_matrix(heading_deg):
+    """2-D rotation from SLAM (x, y) to UTM (easting, northing).
+
+    heading_deg is the compass heading of the LiDAR forward (SLAM map +X)
+    direction, measured clockwise from true north (0=N, 90=E, 180=S, 270=W).
+    Map +Y (LiDAR left) maps to heading - 90 deg.
+    """
+    a = math.radians(float(heading_deg) % 360.0)
+    s = math.sin(a)
+    c = math.cos(a)
+    return np.array([[s, -c], [c, s]], dtype=np.float64)
 
 
 def _bbox_diag(xy):
@@ -682,7 +725,61 @@ def georeference(session_dir, surface, args):
     vertical_offset = float(np.median(gps_alt - slam_z))
     warnings = []
     notes = []
-    if fit["mode"] == "anchor_only":
+    if getattr(args, "deg", None) is not None:
+        # Explicit user-supplied heading of the LiDAR forward (map +X)
+        # direction, clockwise from true north.  Used for stationary sessions
+        # where GPS/SLAM motion cannot recover the heading.
+        heading = float(args.deg) % 360.0
+        r = manual_heading_matrix(heading)
+        anchor_lat = float(np.median(gps["lat"][matched_idx])) if matched \
+            else float(np.median(gps["lat"]))
+        anchor_lon = float(np.median(gps["lon"][matched_idx])) if matched \
+            else float(np.median(gps["lon"]))
+        ae, an, _ = utm_forward(anchor_lat, anchor_lon, zone=zone)
+        anchor_utm = np.array([float(ae), float(an)])
+        if len(slam_xy):
+            slam_anchor = np.median(slam_xy, axis=0)
+        else:
+            slam_anchor = np.zeros(2)
+        t = anchor_utm - r.dot(slam_anchor)
+        angle = math.degrees(math.atan2(r[1, 0], r[0, 0]))
+        angle = (angle + 180.0) % 360.0 - 180.0
+        if angle <= -180.0:
+            angle = 180.0
+        fit["trajectory_fit_mode"] = fit.get("mode")
+        fit["trajectory_fit_fallback_reason"] = fit.get("fallback_reason")
+        fit["mode"] = "manual_heading"
+        fit["quality"] = "manual"
+        fit["rotation_deg"] = float(angle)
+        fit["translation_utm"] = [float(t[0]), float(t[1])]
+        fit["rms_m"] = None
+        fit["inlier_count"] = 0
+        fit["yaw_assumed_deg"] = None
+        fit["heading_deg_from_north"] = float(heading)
+        fit["heading_source"] = "manual (--deg)"
+        fit["heading_convention"] = (
+            "compass heading of the LiDAR forward (SLAM map +X) direction, "
+            "degrees clockwise from true north (0=N, 90=E, 270=W)")
+        fit["anchor"] = {
+            "method": "median GPS fix over the SLAM time range",
+            "lat": anchor_lat,
+            "lon": anchor_lon,
+            "utm": [float(anchor_utm[0]), float(anchor_utm[1])],
+            "slam_xy_mapped_to_anchor": [float(slam_anchor[0]),
+                                         float(slam_anchor[1])],
+        }
+        fit["fallback_reason"] = None
+        warnings.append(
+            "Georeferencing uses a MANUAL heading: LiDAR forward (map +X) "
+            "direction is assumed %.2f deg clockwise from true north "
+            "(--deg). The map is anchored at the median GPS fix; the heading "
+            "is user-supplied and not verified from GPS/SLAM motion."
+            % heading)
+        notes.append(
+            "Manual heading supplied with --deg (%.2f deg clockwise from "
+            "north); this overrides the GPS/SLAM trajectory fit and the "
+            "anchor-only default." % heading)
+    elif fit["mode"] == "anchor_only":
         # Static / degenerate SLAM: anchor at the median matched GPS position
         # and keep map +X = easting, +Y = northing (heading unobservable).
         anchor_lat = float(np.median(gps["lat"][matched_idx])) if matched \
@@ -1092,6 +1189,15 @@ def _georef_headline(geo):
                     ("%.2f" % fit["rms_m"]) if fit.get("rms_m") is not None
                     else "N/A"))
         tone = (120, 230, 160)
+    elif fit["mode"] == "manual_heading":
+        line2 = ("EPSG:%d (WGS84 / UTM %d%s) | %.2f M/PX | %d VALID CELLS"
+                 % (epsg, zone, hem, geo.get("resolution", 0.0) or 0.0,
+                    geo.get("valid_cells", 0) or 0))
+        heading = fit.get("heading_deg_from_north", 0.0)
+        heading = float(heading) if heading is not None else 0.0
+        line3 = ("GEOREF: MANUAL HEADING | LIDAR FWD %.2f DEG CW FROM N"
+                 % heading)
+        tone = (140, 200, 255)
     else:
         line2 = ("EPSG:%d (WGS84 / UTM %d%s) | %.2f M/PX | %d VALID CELLS"
                  % (epsg, zone, hem, geo.get("resolution", 0.0) or 0.0,
@@ -1183,6 +1289,8 @@ def _preview_metadata(title, citation, geo, out_tif, out_json,
             "vertical_offset_m": fit.get("vertical_offset_m"),
             "fallback_reason": fit.get("fallback_reason"),
             "yaw_assumed_deg": fit.get("yaw_assumed_deg"),
+            "heading_deg_from_north": fit.get("heading_deg_from_north"),
+            "heading_source": fit.get("heading_source"),
         },
         "geotiff": os.path.basename(out_tif),
         "metadata_json": os.path.basename(out_json),
@@ -1485,6 +1593,15 @@ def parse_args(argv=None):
                              "fallback is used (default 3 m)")
     parser.add_argument("--max-fit-rms", type=float, default=5.0,
                         help="maximum GPS/SLAM fit RMS in metres (default 5)")
+    parser.add_argument("--deg", type=parse_deg_value, default=None,
+                        metavar="DEG",
+                        help="compass heading of the LiDAR forward (map +X) "
+                             "direction in degrees clockwise from true north "
+                             "(0=north, 90=east, 270=west), e.g. --deg=270 or "
+                             "--deg=270degree.  For stationary sessions where "
+                             "GPS/SLAM motion cannot recover the heading; "
+                             "overrides the trajectory fit and anchor-only "
+                             "default.")
     parser.add_argument("--out-prefix", default="dsm_geo",
                         help="output basename in the session folder "
                              "(default dsm_geo -> dsm_geo.tif / dsm_geo.json)")
@@ -1598,6 +1715,7 @@ def main(argv=None):
                 "gps_min_quality": args.gps_min_quality,
                 "min_slam_motion_m": args.min_slam_motion,
                 "max_fit_rms_m": args.max_fit_rms,
+                "deg_heading": args.deg,
                 "surface": "dsm",
                 "ground_classification": "none",
             },

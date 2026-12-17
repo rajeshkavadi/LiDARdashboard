@@ -40,6 +40,9 @@
 #   session.json          machine + backend + format metadata
 #   recording.log         recorder + shell log
 #   final_report.txt      automatic quality report written when the run ends
+#   gps_raw.nmea          whole-session raw NMEA stream from gpsd (live mode)
+#   gps.csv               whole-session GPS fixes (one row per GGA fix)
+#   gps.log               GPS logger output (gpsd connection / summary)
 #   raw_livox_*.bag       only with --bag
 #
 # Usage:
@@ -70,6 +73,9 @@
 #   --min-free-gb <g>         stop recording below this free space (default 1)
 #   --session-root <dir>      default ~/sayooj/sensor_recording
 #   --no-web                  do not start the web UI / live bridge / tunnel
+#   --no-gps                  do not record GPS (gps_raw.nmea / gps.csv).
+#                             GPS is recorded automatically in --live mode and
+#                             skipped in --replay.  It never fails the run.
 #   --replay <bag>            VALIDATION ONLY: feed /livox/lidar and /livox/imu
 #                             from a bag instead of the physical sensor, so the
 #                             whole recording path can be tested without
@@ -96,6 +102,8 @@
 #   RECORD_DRIVER_TIMEOUT   seconds to wait for the first LiDAR frame (90)
 #   SLAM_LIDAR_TIMEOUT      seconds to wait for /laserMapping (120)
 #   RECORD_NO_WEB          1 = same as --no-web
+#   RECORD_NO_GPS          1 = same as --no-gps
+#   GPSD_HOST / GPSD_PORT  gpsd address (default localhost / 2947)
 #   LIDAR_WEB_PORT          web UI port (default 5000)
 #   LIDAR_WEB_HOST          web bind address (default 0.0.0.0 = local + LAN)
 #   LIDAR_INGEST_PORT       ROS live bridge ingest port (default 8765)
@@ -129,11 +137,13 @@ REORDER_SECONDS="${RECORD_REORDER_SECONDS:-5.0}"
 INPUT_FORMAT="${RECORD_INPUT_FORMAT:-auto}"
 MIN_FREE_GB="${RECORD_MIN_FREE_GB:-1.0}"
 NO_WEB="${RECORD_NO_WEB:-0}"
+NO_GPS="${RECORD_NO_GPS:-0}"
 WEB_PORT="${LIDAR_WEB_PORT:-5000}"
 WEB_HOST="${LIDAR_WEB_HOST:-0.0.0.0}"
 INGEST_PORT="${LIDAR_INGEST_PORT:-8765}"
 SESSION_ROOT="${RECORD_ROOT:-$HOME/sayooj/sensor_recording}"
 RECORDER="$HERE/slam_ws/src/lidar_slam_bridge/scripts/record_session.py"
+GPS_RECORDER="$HERE/scripts/record_gps.py"
 LAUNCH_FILE="mid360_record.launch"
 FASTLIO_CONFIG="$HERE/slam_ws/src/lidar_slam_bridge/config/mid360_web.yaml"
 
@@ -174,6 +184,7 @@ while [ $# -gt 0 ]; do
     --session-root) need_value "$@"; SESSION_ROOT="$2"; shift ;;
     --session-root=*) SESSION_ROOT="${1#*=}" ;;
     --no-web) NO_WEB=1 ;;
+    --no-gps) NO_GPS=1 ;;
     --replay) need_value "$@"; REPLAY_BAG="$2"; shift ;;
     --replay=*) REPLAY_BAG="${1#*=}" ;;
     -h|--help) usage; exit 0 ;;
@@ -263,6 +274,10 @@ unset _p
 case "$NO_WEB" in
   0|1) ;;
   *) echo "start_record: RECORD_NO_WEB must be 0 or 1" >&2; exit 2 ;;
+esac
+case "$NO_GPS" in
+  0|1) ;;
+  *) echo "start_record: RECORD_NO_GPS must be 0 or 1" >&2; exit 2 ;;
 esac
 if awk -v v="$CHUNK_SECONDS" 'BEGIN{exit !(v>0)}'; then :; else
   echo "start_record: --chunk-seconds must be > 0" >&2; exit 2
@@ -719,6 +734,7 @@ esac
 PIDS=()
 ROSCORE_PID=""
 LIVE_PID=""
+GPS_PID=""
 ROSLAUNCH_PID=""
 REC_PID=""
 BAG_PID=""
@@ -848,6 +864,14 @@ summary() {
   log "chunks  : $chunks  (points $points)"
   log "scans   : $scans registered / $input input (${pct})"
   log "rows    : imu $imu, odom $odom, late imu $late_imu, late odom $late_odom"
+  if [ -f "$SESSION/gps.csv" ]; then
+    _gps_rows=$(awk 'END{print (NR > 0 ? NR - 1 : 0)}' "$SESSION/gps.csv" 2>/dev/null || echo 0)
+    _gps_raw=$(wc -l < "$SESSION/gps_raw.nmea" 2>/dev/null | tr -d ' ')
+    log "gps     : ${_gps_rows:-0} fixes, ${_gps_raw:-0} raw NMEA sentences (gps.csv, gps_raw.nmea)"
+    unset _gps_rows _gps_raw
+  elif [ "$NO_GPS" != "1" ] && [ -z "$REPLAY_BAG" ]; then
+    log "gps     : no gps.csv written (see $SESSION/gps.log)"
+  fi
   if [ -f "$SESSION/index.csv" ]; then
     log "index   : $SESSION/index.csv"
     awk -F, '
@@ -1045,6 +1069,24 @@ shutdown_all() {
     fi
   fi
 
+  # 2b. GPS logger: flush and close the whole-session NMEA/CSV files.
+  if [ -n "$GPS_PID" ]; then
+    if kill -0 "$GPS_PID" 2>/dev/null; then
+      kill -TERM "$GPS_PID" 2>/dev/null || true
+      local gwait=0
+      while kill -0 "$GPS_PID" 2>/dev/null; do
+        if [ "$gwait" -ge 10 ]; then
+          kill -KILL "$GPS_PID" 2>/dev/null || true
+          break
+        fi
+        sleep 0.5
+        gwait=$((gwait + 1))
+      done
+    fi
+    wait "$GPS_PID" 2>/dev/null || true
+    log "gps stopped"
+  fi
+
   # 3. Web UI, live bridge and tunnel watcher.
   for pid in "$WEB_WATCH_PID" "$BRIDGE_PID" "$WEB_PID"; do
     [ -n "$pid" ] || continue
@@ -1087,6 +1129,87 @@ trap 'shutdown_all TERM 143' TERM
 # A failure anywhere (set -e) still runs the cleanup, and the EXIT status is
 # preserved by shutdown_all's explicit exit.
 trap 'shutdown_all EXIT $?' EXIT
+
+# ---------------------------------------------------------------------------
+# GPS logger (whole-session files, live mode): read gpsd on localhost:2947,
+# write every raw NMEA sentence to gps_raw.nmea and one row per GGA fix to
+# gps.csv.  Independent of ROS and of the chunked LiDAR files: one pair for
+# the entire session.  If gpsd is unavailable the logger logs why and the
+# LiDAR recording continues unaffected.
+# ---------------------------------------------------------------------------
+if [ "$NO_GPS" = "1" ]; then
+  log "gps: disabled (--no-gps)"
+elif [ -n "$REPLAY_BAG" ]; then
+  log "gps: skipped (validation replay, no sensor)"
+elif [ ! -f "$GPS_RECORDER" ]; then
+  log "WARNING: gps: $GPS_RECORDER missing; GPS is not recorded"
+else
+  _gps_py=""
+  if type lidar_python3 >/dev/null 2>&1; then
+    _gps_py="$(lidar_python3 2>/dev/null || true)"
+  fi
+  if [ -z "$_gps_py" ] && command -v python3 >/dev/null 2>&1; then
+    _gps_py="$(command -v python3)"
+  fi
+  if [ -z "$_gps_py" ]; then
+    log "WARNING: gps: no Python 3 interpreter found; GPS is not recorded"
+  else
+    "$_gps_py" "$GPS_RECORDER" --session-dir "$SESSION" \
+      >>"$SESSION/gps.log" 2>&1 &
+    GPS_PID=$!
+    log "gps: logging to $SESSION/gps_raw.nmea and $SESSION/gps.csv (gpsd ${GPSD_HOST:-localhost}:${GPSD_PORT:-2947}, log: gps.log)"
+    # Wait briefly for the first fix so startup prints a clear GPS confirmation
+    # alongside the LiDAR lines.  Non-fatal: no GPS never stops the recording.
+    _gps_rows=0
+    for _i in $(seq 1 10); do
+      if [ -f "$SESSION/gps.csv" ]; then
+        _gps_rows=$(awk 'END{print (NR > 1 ? NR - 1 : 0)}' "$SESSION/gps.csv" 2>/dev/null || echo 0)
+        [ "${_gps_rows:-0}" -ge 1 ] && break
+      fi
+      kill -0 "$GPS_PID" 2>/dev/null || break
+      sleep 0.5
+    done
+    if ! kill -0 "$GPS_PID" 2>/dev/null; then
+      log "WARNING: gps: logger exited (see $SESSION/gps.log); LiDAR recording continues"
+      wait "$GPS_PID" 2>/dev/null || true
+      GPS_PID=""
+    elif [ "${_gps_rows:-0}" -ge 1 ]; then
+      _gps_summary="$(awk -F, '
+        NR == 1 { for (i = 1; i <= NF; i++) c[$i] = i; next }
+        NF > 1 {
+          q = $c["fix_quality"]; t = $c["gps_utc_time"]
+          m = $c["fix_mode"]; n = $c["satellites_used"]
+          prn = $c["sbas_prn"]; sys = $c["sbas_system"]; snr = $c["sbas_snr_dbhz"]
+        }
+        END {
+          printf "UTC %s, quality %s, %s, sats %s", t, q, (m == "" ? "no fix mode" : m), n;
+          if (prn != "") printf ", SBAS %s PRN %s (%s dB-Hz)", sys, prn, snr;
+          else printf ", SBAS none";
+          printf "\n";
+        }' "$SESSION/gps.csv" 2>/dev/null)"
+      _gps_qual="$(awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "fix_quality") q = i; next } NF > 1 { last = $q } END { print last }' "$SESSION/gps.csv" 2>/dev/null)"
+      case "$_gps_qual" in
+        1|2)
+          log "gps: GPS is UP - gpsd connected, ${_gps_rows} fix(es) recorded; latest fix: $_gps_summary"
+          ;;
+        *)
+          log "gps: GPS logger is up (gpsd connected, ${_gps_rows} row(s)) but NO FIX yet: $_gps_summary"
+          log "gps: check antenna sky view; GPS will keep recording (see $SESSION/gps.log)"
+          ;;
+      esac
+      unset _gps_summary _gps_qual
+    elif grep -q "connected to gpsd" "$SESSION/gps.log" 2>/dev/null; then
+      log "WARNING: gps: gpsd connected but no fix yet; GPS will keep recording (see $SESSION/gps.log)"
+    elif grep -q "gpsd unavailable" "$SESSION/gps.log" 2>/dev/null; then
+      _gps_err="$(grep 'gpsd unavailable' "$SESSION/gps.log" | tail -n 1 | sed 's/^\[gps\] //')"
+      log "WARNING: gps: gpsd unavailable ($_gps_err); LiDAR recording continues, GPS will retry"
+      unset _gps_err
+    else
+      log "WARNING: gps: gpsd has not sent data yet; will keep trying (see $SESSION/gps.log)"
+    fi
+    unset _gps_rows _i _gps_py
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # ROS master (reuse one that is already running)

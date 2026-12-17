@@ -1,0 +1,33 @@
+[gps] recording to /home/nvidia/sayooj/sensor_recording/2026-12-17/11-35-40/gps_raw.nmea and /home/nvidia/sayooj/sensor_recording/2026-12-17/11-35-40/gps.csv (gpsd localhost:2947)
+[gps] connected to gpsd localhost:2947
+[gps] gpsd unavailable (cannot read from timed out object); retrying
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] connected to gpsd localhost:2947
+[gps] stopped: 1249 fixes, 1249 GGA, 9123 raw NMEA sentences, 29 reconnect(s)

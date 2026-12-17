@@ -1,0 +1,110 @@
+RECORDING FINAL REPORT
+======================
+session    : /home/nvidia/sayooj/sensor_recording/2026-12-17/11-35-40
+host       : tegra-ubuntu (nano, aarch64)
+status     : complete
+result     : FAIL
+duration   : 640.9 s (10.7 min)
+time       : 2026-12-17T11:36:20+0000 -> 2026-12-17T11:47:01+0000
+chunks     : 11 of 60 s, 11 written, 14925854 points
+
+CHECKS
+------
+CHECK                                  VALUE                        TARGET                 RESULT
+-------------------------------------- ---------------------------- ---------------------- ------
+recording status                       complete                     complete               PASS
+recorder errors                        0                            0                      PASS
+chunks on disk                         11 (index: 11, written: 11)  all chunks present     PASS
+PCD header vs body size                11/11 match                  all match              PASS
+CSV rows vs index                      match                        all match              PASS
+timestamps monotonic                   1 problem(s)                 yes                    FAIL
+skipped chunks / pending overflow      0 / 0                        0 / 0                  PASS
+input scans (/livox/lidar)             6403                         > 0                    PASS
+registered scans                       6403 / 6403 (100.00 %)       >= 99 %                PASS
+queue drops (cloud/imu/odom/input)     0 (0/0/0/0)                  0                      PASS
+late rows (imu/odom)                   0/0                          0/0                    PASS
+IMU rate                               201.0 Hz                     195-205 Hz             PASS
+IMU max gap                            0.0147 s                     < 0.05 s               PASS
+LiDAR input rate                       10.00 Hz                     9.5-10.5 Hz            PASS
+FAST-LIO2 output rate                  10.00 Hz                     9.5-10.5 Hz            PASS
+odometry rate                          10.00 Hz                     9.5-10.5 Hz            PASS
+FAST-LIO2 lag (input - registered)     steady 0.00 s, max 0.03 s    max +0.5 s             PASS
+    note: 639 valid, 0 invalid, 0 reset(s)
+FAST-LIO2 events                       skip=1 buf=0 loop=0          skip<=1, buf/loop=0    PASS
+    note: skip_no_point=1, buffer_drops=0, loop_back=0
+free disk space                        end 12.0 GB, min 11.3 GB     min >= 1.0 GB          PASS
+peak CPU temperature                   50.0 C                       <= 80 C                PASS
+peak / mean CPU use                    62% / 52%                    info only              INFO
+peak memory use                        54%                          info only              INFO
+
+DETAILS
+-------
+sensor input   : pointcloud2+converter (livox driver; FAST-LIO2 input: pointcloud2+converter (message package livox_ros_driver2))
+FAST-LIO2      : /home/nvidia/mx_ws/devel/lib/fast_lio/fastlio_mapping (release, livox_ros_driver2)
+workspace      : /home/nvidia/mx_ws
+extrinsics T/R : -0.011, -0.02329, 0.04412 / 1, 0, 0, 0, 1, 0, 0, 0, 1
+git            : main @ 416e0adf4592 (dirty working tree)
+power mode     : NVPM WARN: fan mode is not set!;NV Power Mode: MAXN;0
+units          : acc in g, gyro in rad/s, PCD x/y/z metres, frame camera_init
+
+PER CHUNK
+---------
+chunk  points    reg/input  imu/odom     late  status
+0      1280038   601/601 100.0% 11982/600 0     complete
+1      1301212   600/600 100.0% 11999/600 0     complete
+2      1397227   600/600 100.0% 12000/600 0     complete
+3      1433566   600/600 100.0% 12000/600 0     complete
+4      1433027   600/600 100.0% 12000/600 0     complete
+5      1428993   600/600 100.0% 12000/600 0     complete
+6      1425754   600/600 100.0% 12000/600 0     complete
+7      1424265   600/600 100.0% 12000/600 0     complete
+8      1424395   600/599 100.2% 12000/600 0     complete
+9      1423872   600/600 100.0% 12000/600 0     complete
+10     953505    402/403 99.8% 8070/402 0     complete
+
+HOW TO READ THIS REPORT
+-----------------------
+  Start from the top: status and result.
+    PASS = all automatic checks are clean. WARN = usable, but something is
+    not ideal. FAIL = the recording is not complete or not trustworthy.
+
+  1. recording status must be 'complete' and 'recorder errors' must be 0.
+     Anything else means the recorder stopped before it finalized the files.
+  2. chunks on disk must equal chunks written, and 'PCD header vs body size'
+     must match for every chunk. A PCD file with a header POINTS value that
+     does not match its size cannot be loaded correctly.
+  3. input scans (/livox/lidar) is how many LiDAR frames the sensor (or bag)
+     delivered. registered scans is how many FAST-LIO2 processed and wrote
+     into the PCD. registered scans >= 99% of input is healthy. Below 95%
+     means FAST-LIO2 could not keep up (slow CPU, low power mode) or scans
+     were skipped. A value a bit over 100% (e.g. 100.3%) is normal: the
+     registered scan is stamped at scan end and the input at scan start.
+  4. queue drops must be 0. A drop means a message was thrown away before it
+     reached the disk. Small IMU/odom drops are a warning, cloud drops are
+     lost scans.
+  5. IMU rate should be about 200 Hz and the max gap under 0.05 s. A bigger
+     gap means missing motion data; FAST-LIO2 uses the IMU to remove motion
+     distortion. The mean acceleration norm should be about 1 g.
+  6. LiDAR input rate, FAST-LIO2 output rate and odometry rate should all be
+     about 10 Hz (9.5-10.5). Steady 10 Hz means no frames are lost.
+  7. FAST-LIO2 lag = newest LiDAR input stamp minus newest registered scan
+     stamp, in the sensor clock. A small negative value (-0.1 s) is normal:
+     the registered scan is stamped at the end of the scan. A large positive
+     value means FAST-LIO2 is falling behind the input (backlog).
+  8. FAST-LIO2 events: one skip_no_point at startup is normal. buffer_drops
+     or many skip_no_point events mean scans were lost inside FAST-LIO2.
+  9. free disk space must stay above the watchdog value; otherwise the run
+     stops to protect the files already written.
+  10. peak CPU temperature / CPU use / memory are for information. A very
+     hot Nano can throttle and drop frames.
+
+  Other files in the session folder:
+    index.csv     one row per chunk (points, scans, rows, status).
+    health.csv    one line per second: CPU, memory, temperature, disk, queue
+                  sizes, drops, topic rates, FAST-LIO2 lag.
+    session.json  machine, build, config, formats, units, totals.
+    recording.log human-readable log of the same run.
+    chunk_NNNN.pcd        registered point cloud (x y z intensity).
+    chunk_NNNN_imu.csv    acceleration in g and angular rate in rad/s.
+    chunk_NNNN_odom.csv   FAST-LIO2 pose.
+

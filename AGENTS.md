@@ -4234,3 +4234,123 @@ Cloudflare.
     STARTED` banner printed; no `Terminated` line.
 - NOT verified: actual sensor/Nano run of this web-integrated mode; browser
   visual check (only HTML/JS/CSS and API/WebSocket tested).
+
+---
+
+# 2026-12-17 - GPS logging in standalone recording (`start_record.sh --nano --live`)
+
+## Goal
+
+`scripts/start_record.sh` in live mode now also records GPS for the whole
+session through gpsd, reusing the SBAS-watch approach from
+`tools/sbaswatch.py` (gpsd on localhost:2947, `?WATCH={"enable":true,"json":true,"nmea":true};`).
+The GPS files are **not chunked**: one `gps_raw.nmea` and one `gps.csv` per
+session folder, covering the entire recording.  No packages were installed, no
+gpsd/system config was changed.
+
+## Files changed
+
+- `scripts/record_gps.py` (new, executable, Python 3.6+, stdlib only)
+  - connects to gpsd (default `localhost:2947`, overrides `--host/--port` or
+    `GPSD_HOST/GPSD_PORT`), reconnects with a log line if gpsd drops;
+  - writes every raw NMEA sentence to `gps_raw.nmea` verbatim (one sentence
+    per line, flushed as received);
+  - writes one `gps.csv` row per GGA fix, flushed per row;
+  - handles SIGINT/SIGTERM: flushes any pending fix, closes both files and
+    logs a summary (`N fixes, N GGA, N raw NMEA sentences, N reconnect(s)`).
+- `scripts/start_record.sh`
+  - starts `record_gps.py` in `--live` mode right after the session directory
+    is created (before roscore), logging to `$SESSION/gps.log`; uses the
+    profile's Python 3 (`lidar_python3`, fallback `python3`);
+  - skipped in `--replay` (validation only); disable with `--no-gps` or
+    `RECORD_NO_GPS=1` (validated 0/1);
+  - GPS failure is non-fatal: if gpsd is unavailable the logger logs why and
+    retries; the LiDAR recording continues.  A missing `record_gps.py` or
+    Python 3 only logs a warning;
+  - shutdown sends SIGTERM to the GPS logger and waits up to 5 s (KILL after),
+    logs `gps stopped`;
+  - recording summary prints `gps : N fixes, M raw NMEA sentences (gps.csv, gps_raw.nmea)`;
+  - session layout/help documents the new files and `--no-gps` / `RECORD_NO_GPS`.
+- `AGENTS.md` - this section.
+
+## Session files and `gps.csv` columns
+
+Whole-session files next to the chunked PCD/IMU/odom files (same 666 mode):
+
+- `gps_raw.nmea` - raw NMEA sentences from gpsd for the entire duration.
+- `gps.csv` - one row per GGA fix.  Columns:
+  1. `host_receive_s` - host Unix epoch seconds when the GGA was received (`time.time()`, ms resolution, same clock domain as the IMU/odom `host_stamp_s`).
+  2. `gps_utc_time` - GPS UTC time, ISO 8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`) from GGA time + ZDA/RMC date.
+  3. `gps_utc_s` - GPS UTC epoch seconds (for numeric alignment with host time).
+  4. `latitude_deg`, 5. `longitude_deg` - decimal degrees, N/E positive, S/W negative.
+  6. `altitude_msl_m` - height above sea level (GGA field 9, metres).
+  7. `geoid_separation_m` - geoid separation (GGA field 11, metres).
+  8. `fix_quality` - GGA field 6: 0 no fix, 1 GPS, 2 SBAS/DGPS corrections applied, etc.
+  9. `fix_mode` - `2D` / `3D` from GSA field 2 (fallback gpsd TPV mode); blank for no fix.
+  10. `satellites_used` - satellites in solution (GGA field 7).
+  11. `hdop` - horizontal DOP (GGA field 8, fallback GSA HDOP).
+  12. `vdop` - vertical DOP (GSA field 17, fallback SKY `vdop`).
+  13. `epx_m`, 14. `epy_m`, 15. `epv_m`, 16. `ept_s` - gpsd TPV error estimates: longitude, latitude, altitude (m) and time (s).  Empty if no TPV is available.
+  17. `sbas_prn`, 18. `sbas_system`, 19. `sbas_snr_dbhz`, 20. `sbas_used` - strongest SBAS satellite seen in gpsd SKY with PRN >= 120, signal (ss) > 0, and its PRN, system name (GAGAN/MSAS/EGNOS/WAAS/SDCM, same table as `tools/sbaswatch.py`), SNR and gpsd `used` flag (`yes`/`no`).  Blank when no SBAS satellite has signal.
+
+Note: gpsd usually reports SBAS `used:false` even when the receiver is applying
+SBAS corrections; `fix_quality=2` is the indicator that differential/SBAS
+corrections are applied.  If several SBAS satellites are locked, the strongest
+SNR is recorded.
+
+## Commands
+
+```bash
+# normal field run (GPS recorded automatically; web UI unchanged)
+sudo ./scripts/start_record.sh --nano --live
+
+# disable GPS logging (or set RECORD_NO_GPS=1)
+sudo ./scripts/start_record.sh --nano --live --no-gps
+
+# inspect the session afterwards
+tail -3 ~/sayooj/sensor_recording/<date>/<time>/gps.csv
+head -3 ~/sayooj/sensor_recording/<date>/<time>/gps_raw.nmea
+cat ~/sayooj/sensor_recording/<date>/<time>/gps.log
+```
+
+Expected session log lines: `gps: logging to .../gps_raw.nmea and .../gps.csv`
+then `gps: gpsd stream is flowing`; at shutdown `gps stopped`; summary
+`gps : ... fixes, ... raw NMEA sentences`.  If gpsd is down the log shows
+`WARNING: gps: gpsd has not sent data yet` and the LiDAR recording proceeds.
+
+## Verification (on Nano, 2026-12-17)
+
+- `python3 -m py_compile scripts/record_gps.py` and `bash -n scripts/start_record.sh` clean.
+- Standalone 4 s run of `scripts/record_gps.py` against the live gpsd on Nano:
+  60 raw NMEA sentences and valid CSV rows with real values (quality 2, 3D,
+  HDOP 0.81, VDOP 1.2, epx/epy/epv/ept 2.085/2.208/6.785/0.005, SBAS PRN 128
+  GAGAN...); gpsd connection and clean SIGTERM close confirmed.
+- Integration run of `scripts/start_record.sh --nano --live --no-web` with the
+  LiDAR sensor disconnected (`eth0` DOWN, so the run stopped at the input
+  driver): GPS start/shutdown worked end to end before the expected sensor
+  error - `gps.csv`, `gps_raw.nmea`, `gps.log` created, `gps stopped` logged,
+  summary showed 16 fixes / 121 raw NMEA sentences, files mode 666, no leftover
+  ROS/GPS processes.
+- Not re-run end-to-end with the sensor connected (sensor/eth0 was DOWN during
+  this check); the GPS path itself was exercised against the live gpsd and the
+  start/shutdown hooks were exercised through `start_record.sh`.
+- Changes are in the working tree (not committed); push from the Nano.
+
+## Startup confirmation (same day)
+
+`start_record.sh` now waits briefly (up to 5 s) for the first GPS fix after
+starting the logger and prints a clear confirmation next to the LiDAR lines:
+
+```
+[record] gps: logging to .../gps_raw.nmea and .../gps.csv (gpsd localhost:2947, log: gps.log)
+[record] gps: GPS is UP - gpsd connected, 2 fix(es) recorded; latest fix: UTC 2026-12-17T06:00:57.000Z, quality 2, 3D, sats 09, SBAS GAGAN PRN 128 (35 dB-Hz)
+```
+
+If gpsd is connected but the receiver has no fix yet: `gps: GPS logger is up
+(gpsd connected, N row(s)) but NO FIX yet: ...` (non-fatal, keeps recording).
+If gpsd is unavailable: `WARNING: gps: gpsd unavailable (...); LiDAR recording
+continues, GPS will retry`.  `--no-gps` prints `gps: disabled (--no-gps)`.
+
+Re-verified with the sensor still disconnected (`eth0` DOWN): the line above
+printed on startup, files mode 666, clean `gps stopped` and summary (14 fixes,
+108 raw NMEA sentences), no leftover processes.

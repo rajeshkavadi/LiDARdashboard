@@ -43,6 +43,14 @@
 #   gps_raw.nmea          whole-session raw NMEA stream from gpsd (live mode)
 #   gps.csv               whole-session GPS fixes (one row per GGA fix)
 #   gps.log               GPS logger output (gpsd connection / summary)
+#   dsm_geo.tif           post-record georeferenced DSM (Float32 GeoTIFF,
+#                         WGS-84 / UTM, metres above MSL) written after the
+#                         recorder stops in --live mode when GPS is recorded
+#   dsm_geo.json          CRS, georeferencing fit, counts, caveats/warnings
+#   dsm_geo.log           post-record DSM processing log
+#   dsm_geo_top.png       north-up top-view preview of the DSM (EPSG/bounds/
+#                         georef mode embedded as PNG text metadata)
+#   dsm_geo_iso.png       isometric 3-D preview of the DSM (same metadata)
 #   raw_livox_*.bag       only with --bag
 #
 # Usage:
@@ -76,6 +84,11 @@
 #   --no-gps                  do not record GPS (gps_raw.nmea / gps.csv).
 #                             GPS is recorded automatically in --live mode and
 #                             skipped in --replay.  It never fails the run.
+#   --no-dsm                  do not run the post-record georeferenced DSM
+#                             step (dsm_geo.tif / dsm_geo.json / dsm_geo.log).
+#                             It runs automatically after a clean --live stop
+#                             when GPS was recorded; a DSM failure never fails
+#                             the recording.
 #   --replay <bag>            VALIDATION ONLY: feed /livox/lidar and /livox/imu
 #                             from a bag instead of the physical sensor, so the
 #                             whole recording path can be tested without
@@ -103,6 +116,9 @@
 #   SLAM_LIDAR_TIMEOUT      seconds to wait for /laserMapping (120)
 #   RECORD_NO_WEB          1 = same as --no-web
 #   RECORD_NO_GPS          1 = same as --no-gps
+#   RECORD_POST_DSM        0 = same as --no-dsm (default 1)
+#   LIDAR_POST_PYTHON3     Python 3 interpreter for post_record_dsm.py (must
+#                          import numpy and tifffile; auto-detected by default)
 #   GPSD_HOST / GPSD_PORT  gpsd address (default localhost / 2947)
 #   LIDAR_WEB_PORT          web UI port (default 5000)
 #   LIDAR_WEB_HOST          web bind address (default 0.0.0.0 = local + LAN)
@@ -138,12 +154,14 @@ INPUT_FORMAT="${RECORD_INPUT_FORMAT:-auto}"
 MIN_FREE_GB="${RECORD_MIN_FREE_GB:-1.0}"
 NO_WEB="${RECORD_NO_WEB:-0}"
 NO_GPS="${RECORD_NO_GPS:-0}"
+POST_DSM="${RECORD_POST_DSM:-1}"
 WEB_PORT="${LIDAR_WEB_PORT:-5000}"
 WEB_HOST="${LIDAR_WEB_HOST:-0.0.0.0}"
 INGEST_PORT="${LIDAR_INGEST_PORT:-8765}"
 SESSION_ROOT="${RECORD_ROOT:-$HOME/sayooj/sensor_recording}"
 RECORDER="$HERE/slam_ws/src/lidar_slam_bridge/scripts/record_session.py"
 GPS_RECORDER="$HERE/scripts/record_gps.py"
+POST_DSM_SCRIPT="$HERE/tools/post_record_dsm.py"
 LAUNCH_FILE="mid360_record.launch"
 FASTLIO_CONFIG="$HERE/slam_ws/src/lidar_slam_bridge/config/mid360_web.yaml"
 
@@ -185,6 +203,7 @@ while [ $# -gt 0 ]; do
     --session-root=*) SESSION_ROOT="${1#*=}" ;;
     --no-web) NO_WEB=1 ;;
     --no-gps) NO_GPS=1 ;;
+    --no-dsm) POST_DSM=0 ;;
     --replay) need_value "$@"; REPLAY_BAG="$2"; shift ;;
     --replay=*) REPLAY_BAG="${1#*=}" ;;
     -h|--help) usage; exit 0 ;;
@@ -278,6 +297,10 @@ esac
 case "$NO_GPS" in
   0|1) ;;
   *) echo "start_record: RECORD_NO_GPS must be 0 or 1" >&2; exit 2 ;;
+esac
+case "$POST_DSM" in
+  0|1) ;;
+  *) echo "start_record: RECORD_POST_DSM must be 0 or 1" >&2; exit 2 ;;
 esac
 if awk -v v="$CHUNK_SECONDS" 'BEGIN{exit !(v>0)}'; then :; else
   echo "start_record: --chunk-seconds must be > 0" >&2; exit 2
@@ -835,6 +858,86 @@ write_report() {
   fi
 }
 
+run_post_dsm() {
+  # Post-record georeferenced DSM, written into the same session folder next
+  # to the dataset (dsm_geo.tif + dsm_geo.json + dsm_geo.log).  Strictly
+  # non-fatal: a failure here never changes the recording result or exit code.
+  if [ "$POST_DSM" != "1" ]; then
+    log "dsm: skipped (--no-dsm / RECORD_POST_DSM=0)"
+    return 0
+  fi
+  if [ -n "$REPLAY_BAG" ]; then
+    log "dsm: skipped (validation replay has no GPS)"
+    return 0
+  fi
+  if [ "$NO_GPS" = "1" ]; then
+    log "dsm: skipped (--no-gps: no GPS to georeference the DSM)"
+    return 0
+  fi
+  if [ -z "$SESSION" ] || [ ! -d "$SESSION" ]; then
+    return 0
+  fi
+  if [ ! -f "$SESSION/gps.csv" ]; then
+    log "dsm: skipped (no gps.csv in session, so no georeference)"
+    return 0
+  fi
+  local gps_rows
+  gps_rows=$(awk 'END{print (NR > 1 ? NR - 1 : 0)}' "$SESSION/gps.csv" 2>/dev/null || echo 0)
+  if [ "${gps_rows:-0}" -lt 1 ]; then
+    log "dsm: skipped (gps.csv has no fixes)"
+    return 0
+  fi
+  local chunks
+  chunks=$(find "$SESSION" -maxdepth 1 -name 'chunk_*.pcd' 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${chunks:-0}" -lt 1 ]; then
+    log "dsm: skipped (no complete chunk_*.pcd files)"
+    return 0
+  fi
+  if [ ! -f "$POST_DSM_SCRIPT" ]; then
+    log "WARNING: dsm: $POST_DSM_SCRIPT missing; skipping post-record DSM"
+    return 0
+  fi
+
+  # Pick a Python 3 that can import numpy and tifffile (the same packages the
+  # dashboard DSM export needs).  Never activates a venv or installs anything.
+  local cand py=""
+  for cand in "${LIDAR_POST_PYTHON3:-}" \
+              "$(type lidar_python3 >/dev/null 2>&1 && lidar_python3 2>/dev/null || true)" \
+              /usr/bin/python3 \
+              "$(command -v python3 2>/dev/null || true)"; do
+    [ -n "$cand" ] || continue
+    if command -v "$cand" >/dev/null 2>&1 && \
+       "$cand" -c 'import numpy, tifffile' >/dev/null 2>&1; then
+      py="$cand"
+      break
+    fi
+  done
+  if [ -z "$py" ]; then
+    log "WARNING: dsm: no Python 3 with numpy+tifffile found (set LIDAR_POST_PYTHON3); skipping post-record DSM"
+    return 0
+  fi
+
+  log "dsm: generating georeferenced DSM + PNG previews (python3: $py, log: $SESSION/dsm_geo.log)"
+  # post_record_dsm.py writes <session>/dsm_geo.log itself; its stdout/stderr
+  # are appended to recording.log as well so early interpreter errors are kept.
+  local rc=0
+  "$py" "$POST_DSM_SCRIPT" "$SESSION" >>"$SESSION/recording.log" 2>&1 || rc=$?
+  if [ "$rc" -eq 0 ] && [ -f "$SESSION/dsm_geo.tif" ]; then
+    local bytes
+    bytes=$(stat -c %s "$SESSION/dsm_geo.tif" 2>/dev/null || echo 0)
+    log "dsm: wrote $SESSION/dsm_geo.tif (${bytes} bytes), $SESSION/dsm_geo.json, $SESSION/dsm_geo_top.png, $SESSION/dsm_geo_iso.png"
+    # Surface post_record_dsm warnings in the recording log too.
+    if [ -f "$SESSION/dsm_geo.log" ]; then
+      grep '^\[post_dsm\] WARNING:' "$SESSION/dsm_geo.log" 2>/dev/null \
+        | sed 's/^\[post_dsm\] /dsm: /' \
+        | while IFS= read -r _w; do log "$_w"; done || true
+    fi
+  else
+    log "WARNING: dsm: post-record DSM failed (exit $rc); recording data is unaffected (see $SESSION/dsm_geo.log)"
+  fi
+  return 0
+}
+
 summary() {
   local chunks points scans input imu odom late_imu late_odom pct status_file
   chunks=$(find "$SESSION" -maxdepth 1 -name 'chunk_*.pcd' 2>/dev/null | wc -l | tr -d ' ')
@@ -871,6 +974,13 @@ summary() {
     unset _gps_rows _gps_raw
   elif [ "$NO_GPS" != "1" ] && [ -z "$REPLAY_BAG" ]; then
     log "gps     : no gps.csv written (see $SESSION/gps.log)"
+  fi
+  if [ -f "$SESSION/dsm_geo.tif" ]; then
+    _dsm_bytes=$(stat -c %s "$SESSION/dsm_geo.tif" 2>/dev/null || echo 0)
+    log "dsm     : $SESSION/dsm_geo.tif (${_dsm_bytes} bytes) + dsm_geo.json + dsm_geo_top.png + dsm_geo_iso.png"
+    unset _dsm_bytes
+  elif [ -f "$SESSION/dsm_geo.log" ]; then
+    log "dsm     : not generated (see $SESSION/dsm_geo.log)"
   fi
   if [ -f "$SESSION/index.csv" ]; then
     log "index   : $SESSION/index.csv"
@@ -1110,6 +1220,10 @@ shutdown_all() {
     [ -n "$pid" ] || continue
     wait "$pid" 2>/dev/null || true
   done
+
+  # 5. Post-record georeferenced DSM, after recording/GPS files are closed
+  #    and before summary/permissions so the outputs are listed and readable.
+  run_post_dsm
 
   summary
   finalize_permissions

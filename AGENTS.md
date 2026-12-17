@@ -4354,3 +4354,252 @@ continues, GPS will retry`.  `--no-gps` prints `gps: disabled (--no-gps)`.
 Re-verified with the sensor still disconnected (`eth0` DOWN): the line above
 printed on startup, files mode 666, clean `gps stopped` and summary (14 fixes,
 108 raw NMEA sentences), no leftover processes.
+
+---
+
+# 2026-12-17 (later) — post-recording georeferenced DSM in the session folder
+
+## Goal
+
+After a standalone recording stops (Ctrl+C in `scripts/start_record.sh
+--nano --live`), automatically process the session's own chunks and GPS into
+a georeferenced DSM stored **next to the dataset in the same session folder**.
+The same processing can be run manually on any finished session.  No package
+was installed, no system/gpsd/network configuration was changed, and the
+GPS startup/confirmation lines from the earlier section are unchanged.
+
+## Files changed (uncommitted; push from the Nano)
+
+- `tools/post_record_dsm.py` (new; Python 3, `numpy` + `tifffile` only,
+  no PDAL / SMRF / ground classification)
+  - reads `chunk_*.pcd` (binary PCD x/y/z), `chunk_*_odom.csv` and `gps.csv`
+    from the session; never modifies the recording files;
+  - pipeline: 30 m trajectory corridor (5 m lookup grid, same
+    `TrajectoryCorridor` as `webapp/dem_service.py`) -> global 0.3 m voxel
+    neighbourhood noise filter (27 voxels, >= 3 occupied neighbours) ->
+    rank-3 (3rd highest) point per 0.5 m cell (global across chunks);
+  - writes:
+    - `dsm_geo.tif` — Float32 GeoTIFF, north-up WGS-84 / UTM raster,
+      0.5 m default pixels, heights in metres above MSL, nodata `-9999`;
+      tags `33550` (ModelPixelScale), `33922` (ModelTiepoint),
+      `34735` (GeoKeyDirectory with EPSG + `PixelIsArea`), `34737`,
+      `42112` (GDAL metadata), `42113` (GDAL_NODATA);
+    - `dsm_geo.json` — schema `post_record_geodsm/1`: CRS/EPSG, UTM zone,
+      bounds, elevation stats, input/count metrics, parameters,
+      georeferencing fit/quality/vertical offset, `warnings`, `outputs`
+      (including the PNG preview file names/sizes/pixels, isometric triangle
+      count, and `preview_metadata_embedded`);
+    - `dsm_geo_top.png` — 1200x900 north-up top-view preview of the UTM DSM
+      (viridis elevation colours, North arrow, 10 m scale bar, colourbar,
+      header with EPSG/pixel size/valid cells/georef mode+quality, footer
+      with UTM bounds/elevation range/citation and any georef warnings);
+    - `dsm_geo_iso.png` — 1200x900 isometric 3-D preview (heightfield triangle
+      mesh, SW camera, per-pixel z-buffer, 2.0x vertical exaggeration,
+      colourbar, N/E axis indicator, same header/footer);
+    - both PNGs are pure stdlib (`zlib` + `struct`, a built-in 5x7 bitmap
+      font) and embed `tEXt` chunks: `Title`, `Software`, `Description`,
+      `EPSG`, `CRS`, `GeorefMode`, `GeorefQuality`, `GeoTIFF`, `MetadataJSON`
+      and `GeoReference` (a JSON payload with CRS/raster/origin/pixel size/
+      UTM bounds/georeferencing details, plus a note that the PNG is a
+      visual preview only and the GeoTIFF + JSON are authoritative);
+  - PNG generation happens after the GeoTIFF is written and read back; a PNG
+    failure is caught, logged as a warning, appended to `geo["warnings"]`,
+    and never prevents `dsm_geo.tif` / `dsm_geo.json`;
+  - CLI: `python3 tools/post_record_dsm.py <session_dir> [options]`;
+    options include `--resolution`, `--corridor-radius`, `--corridor-cell`,
+    `--voxel`, `--min-neighbors`, `--cell-rank`, `--gps-min-quality`,
+    `--min-slam-motion`, `--max-fit-rms`, `--out-prefix` (default `dsm_geo`),
+    `--quiet`, `-h/--help`.
+- `scripts/start_record.sh`
+  - new `run_post_dsm()` called in `shutdown_all()` after all child
+    processes/record files are closed and **before** `summary` and
+    `finalize_permissions`; new session outputs are therefore listed in the
+    summary and get the usual 666 files / 777 dirs + `$SUDO_USER` ownership;
+  - automatic run is enabled by default (`RECORD_POST_DSM=1`); the tool itself
+    writes `<session>/dsm_geo.log`, its stdout/stderr are also appended to
+    `recording.log`, the script logs the generated files/size, and echoes any
+    `[post_dsm] WARNING:` lines into `recording.log`;
+  - disabled with `--no-dsm` or `RECORD_POST_DSM=0`; skipped in `--replay`,
+    with `--no-gps`/`RECORD_NO_GPS=1`, when `gps.csv` is missing/empty, when
+    no complete `chunk_*.pcd` exists, or when no Python 3 with numpy+tifffile
+    is found;
+  - never fails or changes the recording result/exit code: interpreter or
+    DSM errors only log a warning and leave the recording data untouched;
+  - interpreter search: `${LIDAR_POST_PYTHON3}`, profile `lidar_python3`
+    (Nano venv `/home/nvidia/venvs/mx/bin/python3`, with
+    `OPENBLAS_CORETYPE=ARMV8` already exported by the script), `/usr/bin/python3`,
+    then `python3`; each is tested with `import numpy, tifffile`;
+  - header/usage documents `--no-dsm`, `RECORD_POST_DSM`,
+    `LIDAR_POST_PYTHON3`, and the `dsm_geo.*` session files.
+- `AGENTS.md` — this section.
+
+## Session outputs (new files in `~/sayooj/sensor_recording/<date>/<time>/`)
+
+| file | content |
+| --- | --- |
+| `dsm_geo.tif` | GeoTIFF as above (Float32, EPSG UTM, MSL elevation, nodata -9999) |
+| `dsm_geo.json` | CRS/georeferencing/counts/caveats (`warnings`) + `outputs` block naming the PNG previews |
+| `dsm_geo.log` | full post-processing log written by `tools/post_record_dsm.py` itself (both automatic and manual runs) |
+| `dsm_geo_top.png` | north-up top-view preview PNG (1200x900, EPSG/bounds/georef in `tEXt` metadata) |
+| `dsm_geo_iso.png` | isometric 3-D preview PNG (1200x900, 2x vertical exaggeration, same `tEXt` metadata) |
+
+The PNG previews are generated automatically by the same tool run, appear in
+the automatic shutdown log/summary and in `dsm_geo.json` `outputs`; they are
+**previews only** (for a quick look / sharing) — use the GeoTIFF for GIS or
+measurement.  On the Nano the PNG rendering adds ~17 s to the manual run
+(28.8 s -> 45.9 s on the 11-35-40 session; isometric mesh rasterisation is
+the extra cost).
+
+Automatic shutdown log includes:
+
+```
+[record] dsm: generating georeferenced DSM + PNG previews (python3: ..., log: .../dsm_geo.log)
+[record] dsm: wrote .../dsm_geo.tif (NNN bytes), .../dsm_geo.json, .../dsm_geo_top.png, .../dsm_geo_iso.png
+[record] dsm: WARNING: ...   (if post_record_dsm reported warnings)
+```
+
+and the summary adds `dsm : .../dsm_geo.tif (NNN bytes) + dsm_geo.json +
+dsm_geo_top.png + dsm_geo_iso.png`.
+
+## Georeferencing semantics
+
+- GPS fixes are read from `gps.csv`, keeping `fix_quality >= 1` (configurable),
+  skipping `fix_mode` 1D.  Duplicate GPS rows in the same UTC second (raw GGA
+  plus gpsd/SBAS translated GGA) are combined by median latitude/longitude/
+  altitude and best fix quality.  For the 2026-12-17 11-35-40 session:
+  1,249 CSV rows -> 625 unique fixes.
+- GPS UTC times are matched to SLAM odometry `host_stamp_s` within the
+  trajectory time range (±1 s) and SLAM x/y/z are interpolated at those times.
+- One UTM zone is chosen from the median GPS longitude using a pure NumPy
+  WGS-84 transverse Mercator implementation; EPSG is `326xx` (north) /
+  `327xx` (south).  Here median lon ~78.447 deg -> zone 44 -> **EPSG:32644**.
+- Preferred georeferencing: robust rigid 2-D fit (rotation + translation,
+  metric scale fixed to 1, outlier rejection) from interpolated SLAM x/y to
+  UTM easting/northing.  It is only attempted when both the SLAM trajectory
+  bounding diagonal and the GPS track are at least `--min-slam-motion`
+  (default 3 m), and accepted when inliers >= 5 / >= 50% and RMS <=
+  `--max-fit-rms` (default 5 m).  `georeferencing.mode = "trajectory_fit"`.
+- Degenerate fallback: if SLAM barely translates (or the fit is rejected),
+  the map is anchored at the median matched GPS fix with rotation 0:
+  map +X = UTM east, +Y = UTM north, `georeferencing.mode = "anchor_only"`,
+  `quality = "approximate"`, `yaw_assumed_deg = 0`, and an explicit warning is
+  emitted/logged/put in `dsm_geo.json`.  The true heading is unverified in
+  this mode — do not use the raster for orientation-sensitive measurements.
+- Vertical offset = `median(GPS altitude_msl_m - interpolated SLAM z)` over
+  matched fixes; all raster heights are DSM z + this offset, i.e. metres above
+  mean sea level (NMEA GGA altitude, orthometric datum).  No geoid model is
+  applied beyond the GPS-provided MSL altitude.
+- Rasterisation: for each north-up UTM pixel centre (0.5 m), inverse-transform
+  to the SLAM frame, look up the source DSM cell containing that point, and
+  write `cell_z + vertical_offset`; uncovered pixels are `-9999` nodata.
+
+## Commands
+
+```bash
+# field path: automatic post-record DSM when Ctrl+C finishes the recording
+sudo ./scripts/start_record.sh --nano --live
+
+# disable automatic DSM for one run / via env
+sudo ./scripts/start_record.sh --nano --live --no-dsm
+RECORD_POST_DSM=0 sudo ./scripts/start_record.sh --nano --live
+
+# manual run on a finished session (same outputs, same folder)
+python3 tools/post_record_dsm.py \
+  ~/sayooj/sensor_recording/2026-12-17/11-35-40
+
+# inspect
+ls -l ~/sayooj/sensor_recording/2026-12-17/11-35-40/dsm_geo.*
+python3 - <<'PY'
+import json
+print(json.load(open('/home/nvidia/sayooj/sensor_recording/2026-12-17/11-35-40/dsm_geo.json')))
+PY
+```
+
+Manual run note: the tool writes `<session>/<out-prefix>.log` (default
+`dsm_geo.log`) itself in addition to printing to stdout.  Manual outputs get
+the process umask by default (the automatic path runs `finalize_permissions()`
+afterwards, giving 666 files / 777 dirs and `$SUDO_USER` ownership).
+
+## Verification (Nano, 2026-12-17)
+
+Input session: `~/sayooj/sensor_recording/2026-12-17/11-35-40` (11 chunks,
+GPS + LiDAR, 14,925,854 points).
+
+- `python3 -m py_compile tools/post_record_dsm.py` and
+  `bash -n scripts/start_record.sh` clean; `start_record.sh --help` documents
+  `--no-dsm` / outputs; `RECORD_POST_DSM=2 ./scripts/start_record.sh --replay
+  /etc/hostname` exits 2 with `RECORD_POST_DSM must be 0 or 1`.
+- Manual full-session run on Nano: exit 0 in **31.1 s** (`/usr/bin/python3`,
+  NumPy 1.13.3 / tifffile 2020.9.3); same result in **28.4 s** with the Nano
+  venv Python (`/home/nvidia/venvs/mx/bin/python3`, NumPy 1.19.5 /
+  tifffile 2020.9.3, `OPENBLAS_CORETYPE=ARMV8`).  Outputs:
+  - `dsm_geo.tif` 66,368 bytes, `dsm_geo.json` 3,610 bytes, read-back shape
+    `(141, 116)` (116 cols x 141 rows), all six GeoTIFF tags present;
+    `34735` GeoKeyDirectory has projected model 1, `PixelIsArea` 1,
+    EPSG 32644, units metre/degree; `33550` = (0.5, 0.5, 0.0); `33922` =
+    (0,0,0, 228854.5, 1933264.0, 0).
+  - counts: 11 chunk PCDs, 14,925,854 points total, 14,914,818 corridor,
+    42,866 occupied voxels at 0.3 m, 1,436 noise-rejected, 14,913,382 kept,
+    **4,384 DSM cells**, raster 116x141 = 16,356 px (4,384 valid, 11,972
+    nodata); elevation **547.268 .. 559.150 m**, median 551.290, p99 558.226.
+  - bounds UTM: E 228854.5 .. 228912.5, N 1933193.5 .. 1933264.0, origin top
+    (E 228854.5, N 1933264.0).
+  - GPS: 1,249 rows -> 625 unique fixes, 588 matched to SLAM time range;
+    vertical offset **548.852 m**; zone 44 / EPSG:32644; anchor median
+    lat 17.46878185, lon 78.44720535 -> UTM (228882.827, 1933229.137).
+  - **Georeferencing caveat for this recording:** SLAM trajectory motion is
+    only **1.60 m** bounding diagonal (GPS motion 15.27 m), below the 3 m
+    threshold, so the tool used **`anchor_only` / `quality=approximate`**
+    with rotation 0 (assumed map +X east, +Y north) and emitted the warning
+    `Georeferencing is APPROXIMATE: SLAM trajectory moved 1.60 m (< 3.00 m):
+    heading cannot be recovered from GPS...`.  This is a data/SLAM-motion
+    limitation, not a processing failure; the raster position/height are
+    usable as an approximate local DSM but **heading is unverified**.  A
+    session whose SLAM trajectory actually walks >= 3 m should get
+    `trajectory_fit`; that branch was verified synthetically (below) but not
+    yet on a real moving-SLAM Nano recording.
+- Synthetic checks on the same code: rigid 2-D fit with 37 deg rotation +
+  translation recovered with rotation error ~4e-13 / translation ~1e-9;
+  UTM raster lookup max height error 2.9e-5 m over 100 cells; GeoTIFF write/
+  read round-trip exact and tags present; small-motion input triggers the
+  `anchor_only` fallback.
+- Automatic integration: `run_post_dsm()` extracted from the real script and
+  exercised with `set -eu` — skip branches logged `--no-dsm`, `replay`,
+  `--no-gps`, missing `gps.csv`, no complete chunks; success branch ran on
+  the real 11-35-40 session (31 s), wrote `dsm_geo.tif/json/log`, surfaced
+  the approximate-georef warning, `dsm_geo.log` 2,981 bytes.  A `start_record.sh
+  --replay /etc/hostname --no-web --session-root /tmp/rec_test_root` run
+  exercised the real shutdown path and logged
+  `dsm: skipped (validation replay has no GPS)`; no ROS/GPS/recorder
+  processes were left behind.  (That deliberate invalid replay failed at
+  input-type check before recording, as expected.)
+- Not tested: an actual live sensor recording through the new automatic
+  path end-to-end (the sensor was not part of this test; `--replay` and
+  direct function tests cover the shutdown hook), and the `trajectory_fit`
+  path on a real moving-SLAM session.
+
+## PNG previews (added later 2026-12-17)
+
+- Real manual re-run on the same 11-35-40 session after adding previews:
+  exit 0 in **45.9 s** (`/usr/bin/python3`), wrote
+  `dsm_geo_top.png` **38,684 bytes**, `dsm_geo_iso.png` **64,324 bytes**
+  (both 1200x900), `dsm_geo.tif` 66,368 bytes, `dsm_geo.json` 4,047 bytes
+  with `outputs.preview_top`/`preview_isometric`, `preview_isometric_triangles
+  = 6,387`, `preview_metadata_embedded = true`, isometric vertical
+  exaggeration 2.0; `dsm_geo.log` 3,095 bytes; warnings unchanged
+  (`anchor_only` / `approximate`, heading assumed 0 deg).
+- PNG metadata verified on Nano by parsing chunks: both files contain
+  `CRS`, `Description`, `EPSG` (`32644`), `GeoReference`, `GeoTIFF`,
+  `GeorefMode` (`anchor_only`), `GeorefQuality` (`approximate`),
+  `MetadataJSON`, `Software`, `Title`.
+- Visual check of both downloaded PNGs: top view readable (north-up DSM
+  colours, North arrow, 10 m scale bar, colourbar 547.27-559.15 m MSL,
+  header/footer with EPSG:32644 and the approximate-georef line); iso view
+  shows the heightfield surface with axis indicator and colourbar.
+- Synthetic tests (local, same code): 1200x900 PNGs, chunk metadata present,
+  `trajectory_fit` header variant, isometric triangle mesh (z-buffered
+  triangles replace point splats; fallback splats only for degenerate grids).
+- `start_record.sh` header/usage and shutdown/summary log lines updated to
+  mention both PNG files; `bash -n` clean.
+- PNG is a preview only: the GeoTIFF tags and `dsm_geo.json` are the
+  authoritative georeferencing record.

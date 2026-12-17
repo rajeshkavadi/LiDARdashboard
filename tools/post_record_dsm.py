@@ -31,10 +31,14 @@ Pipeline (NumPy only; no PDAL, no SMRF, no ground classification):
            the true heading cannot be recovered from GPS without motion and is
            reported as assumed (georeferencing quality "approximate").
          - manual heading: --deg <degrees> states the compass heading of the
-           LiDAR forward (map +X) direction, clockwise from true north
-           (0=N, 90=E, 270=W).  Used for stationary sessions where the sensor
-           cannot be moved; overrides the trajectory fit and anchor-only
-           default.  The map stays anchored at the median GPS fix.
+           LiDAR forward direction, clockwise from true north
+           (0=N, 90=E, 180=S, 270=W).  In the SLAM map frame +Y is the LiDAR
+           forward direction and +X is 90 deg clockwise from forward (validated
+           on the stationary 11-35-40 session: facing west, --deg=270 gives
+           the same raster as the earlier map +X = north result).  Used for
+           stationary sessions where the sensor cannot be moved; overrides the
+           trajectory fit and anchor-only default.  The map stays anchored at
+           the median GPS fix.
     5. rotate/resample the cell grid onto a north-up UTM raster and write the
        GeoTIFF with standard ModelPixelScale / ModelTiepoint / GeoKey tags.
 
@@ -399,14 +403,17 @@ def parse_deg_value(text):
 def manual_heading_matrix(heading_deg):
     """2-D rotation from SLAM (x, y) to UTM (easting, northing).
 
-    heading_deg is the compass heading of the LiDAR forward (SLAM map +X)
-    direction, measured clockwise from true north (0=N, 90=E, 180=S, 270=W).
-    Map +Y (LiDAR left) maps to heading - 90 deg.
+    heading_deg is the compass heading of the LiDAR forward direction,
+    measured clockwise from true north (0=N, 90=E, 180=S, 270=W).
+    In the SLAM map frame +Y is the LiDAR forward direction and +X is 90 deg
+    clockwise from forward (right side).  So map +Y maps to the compass
+    heading and map +X maps to heading + 90 deg; equivalently the matrix is a
+    rotation by -heading_deg.
     """
     a = math.radians(float(heading_deg) % 360.0)
     s = math.sin(a)
     c = math.cos(a)
-    return np.array([[s, -c], [c, s]], dtype=np.float64)
+    return np.array([[c, s], [-s, c]], dtype=np.float64)
 
 
 def _bbox_diag(xy):
@@ -758,8 +765,11 @@ def georeference(session_dir, surface, args):
         fit["heading_deg_from_north"] = float(heading)
         fit["heading_source"] = "manual (--deg)"
         fit["heading_convention"] = (
-            "compass heading of the LiDAR forward (SLAM map +X) direction, "
-            "degrees clockwise from true north (0=N, 90=E, 270=W)")
+            "compass heading of the LiDAR forward direction, degrees clockwise "
+            "from true north (0=N, 90=E, 180=S, 270=W); SLAM map +Y is LiDAR "
+            "forward and map +X is 90 deg clockwise from forward")
+        fit["slam_map_plus_x_heading_deg_from_north"] = (
+            (float(heading) + 90.0) % 360.0)
         fit["anchor"] = {
             "method": "median GPS fix over the SLAM time range",
             "lat": anchor_lat,
@@ -770,10 +780,10 @@ def georeference(session_dir, surface, args):
         }
         fit["fallback_reason"] = None
         warnings.append(
-            "Georeferencing uses a MANUAL heading: LiDAR forward (map +X) "
-            "direction is assumed %.2f deg clockwise from true north "
-            "(--deg). The map is anchored at the median GPS fix; the heading "
-            "is user-supplied and not verified from GPS/SLAM motion."
+            "Georeferencing uses a MANUAL heading: LiDAR forward direction "
+            "is assumed %.2f deg clockwise from true north (--deg). The map "
+            "is anchored at the median GPS fix; the heading is user-supplied "
+            "and not verified from GPS/SLAM motion."
             % heading)
         notes.append(
             "Manual heading supplied with --deg (%.2f deg clockwise from "
@@ -1291,6 +1301,8 @@ def _preview_metadata(title, citation, geo, out_tif, out_json,
             "yaw_assumed_deg": fit.get("yaw_assumed_deg"),
             "heading_deg_from_north": fit.get("heading_deg_from_north"),
             "heading_source": fit.get("heading_source"),
+            "slam_map_plus_x_heading_deg_from_north":
+                fit.get("slam_map_plus_x_heading_deg_from_north"),
         },
         "geotiff": os.path.basename(out_tif),
         "metadata_json": os.path.basename(out_json),
@@ -1595,13 +1607,15 @@ def parse_args(argv=None):
                         help="maximum GPS/SLAM fit RMS in metres (default 5)")
     parser.add_argument("--deg", type=parse_deg_value, default=None,
                         metavar="DEG",
-                        help="compass heading of the LiDAR forward (map +X) "
-                             "direction in degrees clockwise from true north "
-                             "(0=north, 90=east, 270=west), e.g. --deg=270 or "
-                             "--deg=270degree.  For stationary sessions where "
-                             "GPS/SLAM motion cannot recover the heading; "
-                             "overrides the trajectory fit and anchor-only "
-                             "default.")
+                        help="compass heading of the LiDAR forward direction "
+                             "in degrees clockwise from true north "
+                             "(0=north, 90=east, 180=south, 270=west), e.g. "
+                             "--deg=270 or --deg=270degree.  For stationary "
+                             "sessions where GPS/SLAM motion cannot recover "
+                             "the heading; overrides the trajectory fit and "
+                             "anchor-only default.  The SLAM map +Y axis is "
+                             "LiDAR forward; map +X is 90 deg clockwise from "
+                             "forward.")
     parser.add_argument("--out-prefix", default="dsm_geo",
                         help="output basename in the session folder "
                              "(default dsm_geo -> dsm_geo.tif / dsm_geo.json)")

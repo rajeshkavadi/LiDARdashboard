@@ -91,11 +91,13 @@
 #                             the recording.
 #   --deg <degrees>           compass heading of the LiDAR forward direction,
 #                             degrees clockwise from true north (0=north,
-#                             90=east, 270=west), e.g. --deg=270 or
+#                             90=east, 180=south, 270=west), e.g. --deg=270 or
 #                             --deg=270degree.  Passed to post_record_dsm.py;
 #                             use it for stationary sessions where the sensor
 #                             cannot move and GPS cannot recover the heading.
-#                             It overrides the GPS/SLAM heading fit.
+#                             It overrides the GPS/SLAM heading fit.  The SLAM
+#                             map +Y axis is LiDAR forward; map +X is 90 deg
+#                             clockwise from forward.
 #   --replay <bag>            VALIDATION ONLY: feed /livox/lidar and /livox/imu
 #                             from a bag instead of the physical sensor, so the
 #                             whole recording path can be tested without
@@ -124,7 +126,7 @@
 #   RECORD_NO_WEB          1 = same as --no-web
 #   RECORD_NO_GPS          1 = same as --no-gps
 #   RECORD_POST_DSM        0 = same as --no-dsm (default 1)
-#   RECORD_DEG             degrees clockwise from north (same as --deg)
+#   RECORD_DEG             LiDAR forward heading clockwise from north (same as --deg)
 #   LIDAR_POST_PYTHON3     Python 3 interpreter for post_record_dsm.py (must
 #                          import numpy and tifffile; auto-detected by default)
 #   GPSD_HOST / GPSD_PORT  gpsd address (default localhost / 2947)

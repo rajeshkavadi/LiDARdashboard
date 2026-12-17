@@ -4703,33 +4703,42 @@ recover the map heading and `post_record_dsm.py` falls back to `anchor_only`
 (map +X = east, +Y = north).  New option `--deg` lets the user state the
 heading explicitly:
 
-- `--deg D` is the **compass heading of the LiDAR forward (SLAM map +X)
-  direction, degrees clockwise from true north** (0 = north, 90 = east,
-  180 = south, 270 = west).
+- `--deg D` is the **compass heading of the LiDAR forward direction,
+  degrees clockwise from true north** (0 = north, 90 = east, 180 = south,
+  270 = west).
 - Suffixes are accepted: `270`, `270degree`, `270 degrees`, `270deg`, `270°`;
   negative and >360 values are normalised modulo 360.
-- Rotation matrix from SLAM (x, y) to UTM (easting, northing):
-  R = [[sin A, -cos A], [cos A, sin A]].  Map +X maps to heading A, map +Y
-  (LiDAR left) maps to A - 90.  The map stays anchored at the median matched
-  GPS fix (same anchor as `anchor_only`); vertical offset and UTM zone are
-  unchanged.
+- **Corrected axis convention (validated on the real stationary session):**
+  the SLAM map **+Y is LiDAR forward** and **+X is 90 deg clockwise from
+  forward** (right side), not map +X forward.  The first implementation
+  assumed map +X forward, so a user facing west had to pass `--deg=0` to get
+  the right orientation.  Rotation matrix from SLAM (x, y) to UTM
+  (easting, northing) is now R = [[cos H, sin H], [-sin H, cos H]]
+  (rotation by -H): map +Y maps to the compass heading H, map +X to H + 90.
+  The map stays anchored at the median matched GPS fix (same anchor as
+  `anchor_only`); vertical offset and UTM zone are unchanged.
 - It overrides both the GPS/SLAM trajectory fit and the anchor-only default
-  whenever supplied.  `--deg=90` reproduces the old default exactly
-  (byte-identical GeoTIFF verified).
+  whenever supplied.  Under the corrected convention, `--deg=270` (facing
+  west) reproduces the old `--deg=0` raster **byte-for-byte** (GeoTIFF md5
+  `1159812f3909edee5661b9d1d87c0198` on the `11-35-40` session).  `--deg=0`
+  is now the identity transform (same as the old `--deg=90` / `anchor_only`
+  default).
 
 ## Files changed
 
 - `tools/post_record_dsm.py`
   - new `parse_deg_value`, `manual_heading_matrix`, CLI `--deg`;
   - `georeference()` manual-heading branch: `georeferencing.mode =
-    "manual_heading"`, `quality = "manual"`, `rotation_deg = 90 - A`
-    (normalised to (-180, 180]), `heading_deg_from_north = A`,
+    "manual_heading"`, `quality = "manual"`, `rotation_deg = -H`
+    (normalised to (-180, 180]), `heading_deg_from_north = H` (LiDAR
+    forward), `slam_map_plus_x_heading_deg_from_north = (H + 90) % 360`,
     `heading_source = "manual (--deg)"`, `heading_convention`,
     `trajectory_fit_mode` / `trajectory_fit_fallback_reason` kept for
     diagnostics, explicit warning in `warnings` and note in JSON;
   - JSON `parameters.deg_heading`; preview metadata carries
-    `heading_deg_from_north` / `heading_source`; PNG headline shows
-    `GEOREF: MANUAL HEADING | LIDAR FWD <A> DEG CW FROM N`;
+    `heading_deg_from_north` / `heading_source` /
+    `slam_map_plus_x_heading_deg_from_north`; PNG headline shows
+    `GEOREF: MANUAL HEADING | LIDAR FWD <H> DEG CW FROM N`;
   - module docstring and `--help` updated.
 - `scripts/start_record.sh`
   - new `--deg <value>` / `--deg=<value>` (and `RECORD_DEG` env); early
@@ -4740,7 +4749,7 @@ heading explicitly:
 ## Commands
 
 ```bash
-# field run: stationary LiDAR, forward direction faces 270 deg clockwise from north
+# field run: stationary LiDAR, forward direction faces west (270 deg clockwise from north)
 sudo ./scripts/start_record.sh --nano --live --deg=270degree
 
 # manual re-processing of a finished session with an explicit heading
@@ -4755,17 +4764,23 @@ RECORD_DEG=270 sudo ./scripts/start_record.sh --nano --live
 - `python3 -m py_compile tools/post_record_dsm.py` and
   `bash -n scripts/start_record.sh` clean on laptop and Nano.
 - Local parser/matrix checks: accepted forms above, invalid strings rejected;
-  R(0) maps +X to north, R(90) identity, R(180) +X south, R(270) +X west.
+  corrected matrix: H=0 identity (+Y north), H=90 +Y east, H=270 +Y west/
+  +X north and equal to the old matrix for A=0.
 - Start-script validation: `--deg=abc` exits 2 with
   `invalid --deg value: abc`; `--deg=270degree` passes validation.
 - Nano real-session runs (manual, test prefixes, removed afterwards):
-  - `--deg=90`: `mode=manual_heading quality=manual rotation=0.000`,
-    origin E 228854.5 N 1933264.0; GeoTIFF md5 `89c7d057...` **identical** to
-    the existing anchor-only `dsm_geo.tif`;
-  - `--deg=270degree`: `rotation=180.000 deg`, heading 270, origin
-    E 228853.0 N 1933264.5, same 4,384 valid cells, elevation
-    547.268..559.150 m MSL, EPSG:32644; PNG previews written with the manual
-    heading headline.
+  - The user validated the earlier convention on session `11-35-40`: facing
+    west, old `--deg=0` gave the correct orientation (`mode=manual_heading`,
+    `heading 0.0`, `rotation 90.0`, origin E 228882.827 N 1933229.137,
+    GeoTIFF md5 `1159812f3909edee5661b9d1d87c0198`).  Old `--deg=90` was the
+    identity / old default and changed nothing.
+  - After the axis fix, new `--deg=270` (facing west) produced the **same
+    GeoTIFF byte-for-byte** (md5 `1159812f3909edee5661b9d1d87c0198`), with
+    `heading 270.0`, `rotation 90.0`, `slam_map_plus_x_heading 0.0` and the
+    same origin.  New `--deg=0` is the identity transform (`rotation 0`),
+    equal to the old `--deg=90` / `anchor_only` default.
+  - Verified: `python3 -m py_compile`, `bash -n` clean on laptop and Nano;
+    temporary `--out-prefix` outputs removed; session `dsm_geo.*` untouched.
 - Not tested: a full live recording with `--deg` through the automatic
   `start_record.sh` shutdown path (no sensor attached during this check); the
   forwarding code is the same invocation used for `--deg` in `run_post_dsm`.

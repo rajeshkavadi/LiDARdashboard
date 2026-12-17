@@ -4603,3 +4603,91 @@ GPS + LiDAR, 14,925,854 points).
   mention both PNG files; `bash -n` clean.
 - PNG is a preview only: the GeoTIFF tags and `dsm_geo.json` are the
   authoritative georeferencing record.
+
+## Clarifications (2026-12-17, from field use)
+
+### The post-record DSM runs automatically — no manual step after Ctrl+C
+
+After `sudo ./scripts/start_record.sh --nano --live` stops with Ctrl+C, the
+georeferenced DSM is produced by the script itself: `run_post_dsm()` is called
+from `shutdown_all()` after the recorder files are closed and before
+`summary`/`finalize_permissions`. The terminal shows:
+
+```
+[record] dsm: generating georeferenced DSM + PNG previews (python3: ..., log: .../dsm_geo.log)
+[record] dsm: wrote .../dsm_geo.tif (NNN bytes), .../dsm_geo.json, .../dsm_geo_top.png, .../dsm_geo_iso.png
+```
+
+and the five files (`dsm_geo.tif`, `dsm_geo.json`, `dsm_geo.log`,
+`dsm_geo_top.png`, `dsm_geo_iso.png`) are already in the session folder. It is
+skipped automatically in `--replay`, with `--no-gps`/`RECORD_NO_GPS=1`, when
+`gps.csv` is missing or empty, when no complete `chunk_*.pcd` exists, or when
+disabled with `--no-dsm` / `RECORD_POST_DSM=0`.
+
+Running `python3 tools/post_record_dsm.py <session_dir>` by hand is therefore
+**optional** and only needed to:
+
+- re-process an older session that has no `dsm_geo.*` files;
+- re-run with different parameters (`--resolution`, `--corridor-radius`,
+  `--voxel`, `--cell-rank`, `--out-prefix`, ...);
+- debug a failed or skipped automatic run.
+
+A manual run overwrites the `dsm_geo.*` files of that session, writes its own
+`dsm_geo.log`, and gets the process umask (the automatic path additionally
+runs `finalize_permissions()`, i.e. 666 files / 777 dirs).
+
+### The 90 deg clockwise tilt in QGIS: per-session heading, not a fixed rule
+
+Observed on the `11-35-40` session: the georeferenced raster loads at the right
+place in QGIS, but the map content is rotated ~90 deg clockwise. This is
+**expected in `anchor_only` mode** and is not a bug in the tags or the GPS
+match.
+
+Cause: FAST-LIO2 initialises with `rot = I` (no gravity or heading
+alignment), so the SLAM map frame is the sensor body frame **at the instant
+the recording starts** — map +X is the direction the sensor's x-axis pointed
+at t=0, not north. In `anchor_only` the tool intentionally assumes
+map +X = UTM east and +Y = UTM north (`yaw_assumed_deg: 0`). If the sensor was
+actually facing north (or south) when recording began, every cell lands 90 deg
+(or 180 deg) off. It is a constant offset for that one session.
+
+Important consequence: the rotation offset is **not** a hardware-mounting
+requirement. The LiDAR and GPS do not have to face a particular way for
+recording to be correct — but a **hardcoded** rotation is only valid for
+sessions started with the same heading. Baked-in `+90 deg` would be wrong for
+any session started facing a different direction.
+
+Correct ways to fix it, in order of preference:
+
+1. **Move >= 3 m while recording.** Then the tool uses `trajectory_fit`
+   (robust rigid 2-D fit of SLAM x/y to the GPS UTM track, outlier rejection),
+   which measures the rotation per session instead of assuming it. No hardware
+   rule and no manual correction. The `11-35-40` session stayed in
+   `anchor_only` because SLAM translated only 1.60 m.
+2. **Per-session manual override** (`--yaw-offset DEG`, not implemented yet):
+   apply the rotation inside the tool before rasterisation so the GeoTIFF
+   tiepoint/pixel scale, `dsm_geo.json` and the PNGs all describe the same
+   transform, and record it as a manual assumption (e.g.
+   `yaw_offset_source: manual`).
+3. GPS course-over-ground as a heading estimate when GPS moves but SLAM barely
+   does — weakest option, it assumes the walker/vehicle heading matches the
+   sensor x-axis.
+
+What **not** to do: rotate/re-export the `.tif` in QGIS. That leaves the
+GeoTIFF tags describing a different raster than the pixels, and
+`dsm_geo.json` would disagree with the file — destroying the very
+georeferencing evidence described earlier.
+
+Also note that `anchor_only` assumes the map is level (no roll/pitch from the
+initial attitude). A tilt in QGIS that is not a pure yaw rotation is that
+assumption showing up, not a rotation mistake.
+
+Verification of the claim "this raster is georeferenced" is unchanged: read the
+GeoTIFF tags (`gdalinfo dsm_geo.tif`: EPSG:32644, origin, pixel size,
+GeoTransform; tags `33550`, `33922`, `34735` with 4326/32644/9001) and
+`dsm_geo.json` (`crs.epsg`, `bounds_utm`, `georeferencing.mode/quality`).
+The dashboard's local DSM has the same tag numbers but **no EPSG**, an origin
+near `(0, 0)` and the citation `LOCAL SLAM map frame; X/Y are metres from the
+map origin`. The PNG previews print the EPSG and georef mode on the image and
+embed them as `tEXt` chunks, but a PNG has no geotransform and is a preview
+only.

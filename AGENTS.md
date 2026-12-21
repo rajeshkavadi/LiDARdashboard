@@ -4784,3 +4784,187 @@ RECORD_DEG=270 sudo ./scripts/start_record.sh --nano --live
 - Not tested: a full live recording with `--deg` through the automatic
   `start_record.sh` shutdown path (no sensor attached during this check); the
   forwarding code is the same invocation used for `--deg` in `run_post_dsm`.
+
+---
+
+# 2026-12-21 — incremental DSM during live recording (`tools/incremental_dsm.py`)
+
+## Goal
+
+In `--live` standalone recording (`scripts/start_record.sh`), accumulate the
+DSM point-level work while recording instead of waiting until Ctrl+C.  Each
+fully closed chunk is summarised by a low-priority worker; after Ctrl+C the
+final corridor/voxel/rank merge, georeferencing, GeoTIFF, JSON and PNG previews
+are written as before.  The recording pipeline is unchanged: FAST-LIO2 config,
+acquisition, chunk duration/format, GPS handling, web UI, directories, and the
+batch `tools/post_record_dsm.py` remain the fallback.
+
+## Files and layout
+
+- `tools/incremental_dsm.py` (new): incremental worker / finalizer.  Reuses
+  the batch tool's helpers (`read_pcd_xyz`, `load_trajectory`, `georeference`,
+  `rasterize_utm`, `write_georeferenced_geotiff`, previews, corridor and
+  voxel helpers) and mirrors its JSON schema.
+- `scripts/start_record.sh`: starts the worker in live mode after GPS is
+  confirmed, writes `FINALIZE` on Ctrl+C, waits for it, and falls back to
+  `tools/post_record_dsm.py` on failure.  `scripts/start_record_backup_gps_live_dsm.sh`
+  is untouched (user backup).  `tools/post_record_dsm.py` is unchanged.
+- Session additions:
+  - `.dsm_incremental/state.npz` — atomic snapshot (`state.npz.tmp.<pid>` →
+    fsync → `os.replace` → fsync dir) with processed chunk IDs + metadata and
+    point summaries;
+  - `.dsm_incremental/worker_status.json` — phase/chunks/triples/timing/CPU/RSS;
+  - `.dsm_incremental/FINALIZE` — flag written by `start_record.sh` to request
+    finalization (worker ignores SIGINT from the terminal Ctrl+C);
+  - `dsm_incremental.log` — per-chunk worker log.
+- Existing final outputs stay `dsm_geo.tif`, `dsm_geo.json`, `dsm_geo.log`,
+  `dsm_geo_top.png`, `dsm_geo_iso.png` in the session folder.
+
+## How it works
+
+- Worker polls `index.csv` for rows with `status=complete`; it requires the
+  finished `chunk_NNNN.pcd` (never opens `.pcd.tmp`), matching odometry CSV and
+  the closed index row.  Each chunk is summarised by
+  `(coarse corridor cell, DSM cell, 0.3 m voxel)` with the top `cell-rank`
+  z values and counts.  All points are retained per chunk, so the final
+  trajectory corridor can only enlarge and the final result stays exact.
+- After each chunk the summary is merged and the state is atomically replaced;
+  processed chunk IDs are stored in the same snapshot, so restart never
+  duplicates or loses a chunk.
+- Worker priority: `nice -n 19`, `ionice -c3` when available, single-thread
+  BLAS env (`OPENBLAS/OMP/MKL/NUMEXPR_NUM_THREADS=1`); optional affinity via
+  `RECORD_DSM_TASKSET` (default unset).  Not added to `PIDS`/`kill_tree`.
+- Signals: SIGINT is ignored (so terminal Ctrl+C cannot kill it before
+  finalization); SIGTERM/SIGHUP stop after the current step and preserve state.
+- Ctrl+C path (`shutdown_all` step 5): recorder and GPS stop/finalize first,
+  then `FINALIZE` is written; the worker drains remaining complete chunks and
+  runs the global corridor/voxel/rank merge, georeference, raster, GeoTIFF,
+  JSON and (only at the end) PNG previews.  `start_record.sh` logs
+  `dsm-incremental: SUCCESS ... total_dsm_time=...` and the output list.  On
+  any failure (worker rc ≠ 0, status not `success: true`, no `dsm_geo.tif`) it
+  logs a warning, keeps `.dsm_incremental`, and runs the intact batch
+  `post_record_dsm.py` fallback.  `--deg`/`RECORD_DEG` is forwarded to both.
+- Crash recovery: if the worker died during recording but `state.npz` exists,
+  `run_incremental_dsm` relaunches `incremental_dsm.py --finalize` from the
+  saved state; finalization also drains any chunks closed while the worker was
+  dead.  Missing/corrupt state fails safely and triggers the batch fallback.
+- When the worker is not started (replay, `--no-gps`, no GPS logger, no Python
+  3 with numpy+tifffile, `--no-dsm`) the original batch path runs unchanged.
+- Worker env: `RECORD_DSM_WAIT_TIMEOUT` (default 600 s), `RECORD_DSM_TASKSET`,
+  `LIDAR_POST_PYTHON3`; worker CLI options mirror `post_record_dsm.py`
+  (`--resolution`, `--corridor-radius`, `--corridor-cell`, `--voxel`,
+  `--min-neighbors`, `--cell-rank`, `--gps-min-quality`, `--min-slam-motion`,
+  `--max-fit-rms`, `--deg`, `--out-prefix`) plus `--state-dir`, `--once`,
+  `--finalize`, `--poll-seconds`.
+
+## Commands
+
+```bash
+# normal live recording with incremental DSM (Nano)
+sudo ./scripts/start_record.sh --nano --live
+sudo ./scripts/start_record.sh --nano --live --deg=258
+
+# manual processing / resume on a finished or crashed session
+python3 tools/incremental_dsm.py <session_dir> --once
+python3 tools/incremental_dsm.py <session_dir> --finalize --deg 258
+
+# fallback / comparison (unchanged batch tool)
+python3 tools/post_record_dsm.py <session_dir> --deg 258
+```
+
+## Validation on Nano (NVIDIA Jetson, MAXN, 2026-12-21)
+
+All numbers below are measured on Nano; temporary validation outputs/state were
+removed afterwards and the original session `dsm_geo.*` files were left
+untouched.  Evidence copies are in `/tmp/opencode/nano_incr_evidence/` on the
+laptop (outside the repo).
+
+### A. Batch vs incremental, cell-by-cell (session `2026-12-17/11-35-40`)
+
+11 chunks, 14,925,854 points, `--deg 258`, separate prefixes/state dirs:
+
+| item | batch `post_record_dsm.py` | incremental `incremental_dsm.py --finalize` |
+| --- | --- | --- |
+| wall / reported time | 34.99 s wall (log: 34.4 s) | 31.0 s worker status (~31.6 s wall) |
+| CPU user+sys | 33.19 + 0.73 s | 28.55 + 0.98 s |
+| active DSM time | 34.4 s after stop | 30.88 s total (25.78 s chunks + 5.10 s finalize) |
+| max RSS | not measured | 238,956 KB (~233 MB) |
+| state | — | 66,281 triples / 2.79 MB |
+| GeoTIFF | md5 `9c797cbd7d35a0998639826465d02b72`, 142x118, 67,968 B | **same md5**, 142x118, 67,968 B |
+
+Cell-by-cell GeoTIFF comparison: total 16,756 px, valid 4,386 both (4,384 DSM
+cells), coverage equal = true, matching pixels 16,756, diff pixels 0, max diff
+0.0, mean diff 0.0.  JSON equality true for `counts`, `elevation`,
+`bounds_utm`, `crs`, `inputs`, `parameters`, `georeferencing`.
+
+### C. Crash recovery (same session, fresh state)
+
+- Started watch worker, waited for the first atomic `state.npz` (chunk `0000`,
+  47,250 triples, 2.08 MB), then `kill -9` while chunk `0001` was being
+  processed.  State on disk held processed `['0000']` only; status showed the
+  in-progress chunk retried on resume.
+- Resumed with `--finalize`: chunks `0001`–`0010` processed once (11 total,
+  66,281 triples, 2.79 MB state), no duplicate/loss; finalize 5.21 s, total
+  28.56 s; GeoTIFF md5 identical to batch; all JSON groups equal.
+- Also exercised the real `start_record.sh` helper functions (`post_python3`,
+  `pid_alive`, `run_incremental_dsm`, ...) extracted from the script with
+  `WORKER_PID=""` and the saved 1-chunk state: it logged `resuming
+  finalization from saved state (crash recovery)` and `dsm-incremental:
+  SUCCESS ...`, wrote all outputs with md5 identical to batch (31.72 s total;
+  26.02 s user + 1.04 s sys; max RSS 231.9 MB).
+- Fallback check: corrupt `state.npz` made `run_incremental_dsm` return
+  non-zero (caller logs fallback to batch) without writing `dsm_geo.tif`;
+  batch `post_record_dsm.py` itself was verified in A.
+
+### B. FAST-LIO2 performance with/without worker (walking replay, 300 s prefix)
+
+Dataset: `~/sayooj/sensor_recording/2026-12-08/recording_204159/lidar_data/livox_20261208_204159.bag`,
+first 300 s via `start_record.sh --nano --replay ... --no-web --session-root`,
+MAXN, same 5 chunks; test run had `incremental_dsm.py` attached with `nice 19`,
+`ionice -c3`, single-thread BLAS.  Metrics from each session's `health.csv` and
+complete `index.csv` rows:
+
+| metric | baseline (no worker) | with worker | delta |
+| --- | ---: | ---: | ---: |
+| registered / input / pct | 2,127 / 2,826 / **75.27 %** | 2,113 / 2,820 / **74.93 %** | **-0.34 pp** |
+| 1 Hz lag mean | 0.225 s | 0.228 s | +0.003 s |
+| 1 Hz lag p95 | 0.400 s | 0.401 s | +0.001 s |
+| 1 Hz lag max | 0.500 s | 0.501 s | +0.001 s |
+| recordings | rc 0, 5 chunks complete | rc 0, 5 chunks complete | — |
+
+Worker on those 5 chunks: 31.68 s active over 318 s recording wall (~10 %
+duty), per-chunk read 2.27–6.78 s, merge up to 1.26 s, save up to 1.73 s;
+state 394,883 triples / 16.58 MB.  The same 5 chunks re-run with `--once`:
+wall 29.23 s, user 21.64 s, sys 1.00 s, max RSS 417,816 KB (~408 MB).
+
+Target assessment: registered reduction **-0.34 pp** (target < 1 pp → PASS).
+Max lag was **0.500 s baseline vs 0.501 s with worker**: baseline replay was
+already at the buffer/drop ceiling (both runs logged FAST-LIO2 input-buffer
+overflow drops and only ~75 % registered on this 300 s replay), so the
+worker's marginal effect is +1 ms and within the baseline 0.5 s boundary; the
+strict `< 0.5 s` absolute target is **marginally missed (0.501 s)** while p95
+is 0.401 s.  This is not a worker regression (baseline itself was 0.500 s and
+already dropping scans on replay); it is the Nano replay path's FAST-LIO2
+throughput ceiling.
+
+## Limitations / caveats
+
+- No physical-sensor live session was run for this feature in the validation
+  above; the worker/finalizer, crash recovery and script helpers were exercised
+  on the real Nano session data and replay path.  Live path differences are the
+  GPS logger, driver and web UI (unchanged; recording pipeline preserved).
+- Validation B used a 300 s prefix (5 chunks) of the 967.5 s walking bag, not
+  the full bag; baseline itself only registered ~75 % in this recording replay
+  setup.
+- Worker memory scales with state size: ~233 MB RSS on the stationary 11-chunk
+  session (2.79 MB state), ~408 MB on the 5-chunk walking replay (16.6 MB
+  state, 394,883 triples); long walking sessions with many unique cells/voxels
+  can grow larger (bounded by geometric cells/voxels, no explicit cap).
+- State is kept after finalization for crash recovery/diagnostics; no automatic
+  cleanup/compaction policy is implemented.
+- PNG previews are only generated in finalization (never during recording).
+- Worker ignores SIGINT by design; SIGTERM/SIGHUP stop without finalizing and
+  preserve state.
+- Batch fallback remains `tools/post_record_dsm.py` and is unchanged; changes
+  are uncommitted in the working tree (`tools/incremental_dsm.py` new,
+  `scripts/start_record.sh` modified).

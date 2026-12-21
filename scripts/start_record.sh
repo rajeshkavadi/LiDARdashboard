@@ -51,7 +51,18 @@
 #   dsm_geo_top.png       north-up top-view preview of the DSM (EPSG/bounds/
 #                         georef mode embedded as PNG text metadata)
 #   dsm_geo_iso.png       isometric 3-D preview of the DSM (same metadata)
+#   .dsm_incremental/     incremental DSM worker state (atomic state.npz +
+#                         worker_status.json; kept for crash recovery)
+#   dsm_incremental.log   incremental DSM worker log (per-chunk progress)
 #   raw_livox_*.bag       only with --bag
+#
+# DSM processing: in --live mode a low-priority worker
+# (tools/incremental_dsm.py, nice 19, idle I/O, single-threaded BLAS)
+# summarises each closed chunk while recording continues.  After Ctrl+C the
+# recorder closes the last chunk, the worker drains the remaining chunks and
+# applies the final corridor/voxel/rank merge, georeferencing, GeoTIFF and PNG
+# previews (only at the end).  If the incremental path fails, the existing
+# batch tools/post_record_dsm.py runs as fallback on the same session folder.
 #
 # Usage:
 #   scripts/start_record.sh --live [options]
@@ -85,7 +96,8 @@
 #                             GPS is recorded automatically in --live mode and
 #                             skipped in --replay.  It never fails the run.
 #   --no-dsm                  do not run the post-record georeferenced DSM
-#                             step (dsm_geo.tif / dsm_geo.json / dsm_geo.log).
+#                             step or its incremental worker
+#                             (dsm_geo.tif / dsm_geo.json / dsm_geo.log).
 #                             It runs automatically after a clean --live stop
 #                             when GPS was recorded; a DSM failure never fails
 #                             the recording.
@@ -126,9 +138,14 @@
 #   RECORD_NO_WEB          1 = same as --no-web
 #   RECORD_NO_GPS          1 = same as --no-gps
 #   RECORD_POST_DSM        0 = same as --no-dsm (default 1)
+#   RECORD_DSM_WAIT_TIMEOUT seconds to wait for incremental finalization after
+#                          Ctrl+C (default 600; then fallback batch runs)
+#   RECORD_DSM_TASKSET     optional CPU list for taskset on the DSM worker
+#                          (default unset = no affinity pinning)
 #   RECORD_DEG             LiDAR forward heading clockwise from north (same as --deg)
-#   LIDAR_POST_PYTHON3     Python 3 interpreter for post_record_dsm.py (must
-#                          import numpy and tifffile; auto-detected by default)
+#   LIDAR_POST_PYTHON3     Python 3 interpreter for post_record_dsm.py and the
+#                          incremental DSM worker (must import numpy and
+#                          tifffile; auto-detected by default)
 #   GPSD_HOST / GPSD_PORT  gpsd address (default localhost / 2947)
 #   LIDAR_WEB_PORT          web UI port (default 5000)
 #   LIDAR_WEB_HOST          web bind address (default 0.0.0.0 = local + LAN)
@@ -173,6 +190,7 @@ SESSION_ROOT="${RECORD_ROOT:-$HOME/sayooj/sensor_recording}"
 RECORDER="$HERE/slam_ws/src/lidar_slam_bridge/scripts/record_session.py"
 GPS_RECORDER="$HERE/scripts/record_gps.py"
 POST_DSM_SCRIPT="$HERE/tools/post_record_dsm.py"
+INCREMENTAL_SCRIPT="$HERE/tools/incremental_dsm.py"
 LAUNCH_FILE="mid360_record.launch"
 FASTLIO_CONFIG="$HERE/slam_ws/src/lidar_slam_bridge/config/mid360_web.yaml"
 
@@ -534,6 +552,10 @@ SENSOR_CONFIG_RUNTIME="$LIVOX_RUNTIME_DIR/MID360s_config.json"
 RECORD_STOP_TIMEOUT="${RECORD_STOP_TIMEOUT:-30}"
 RECORD_DRIVER_TIMEOUT="${RECORD_DRIVER_TIMEOUT:-90}"
 SLAM_LIDAR_TIMEOUT="${SLAM_LIDAR_TIMEOUT:-120}"
+DSM_WAIT_TIMEOUT="${RECORD_DSM_WAIT_TIMEOUT:-600}"
+case "$DSM_WAIT_TIMEOUT" in
+  ''|*[!0-9]*) echo "start_record: RECORD_DSM_WAIT_TIMEOUT must be an integer" >&2; exit 2 ;;
+esac
 
 # ---------------------------------------------------------------------------
 # Live preflight: refuse to start when the input topic cannot be trusted.
@@ -794,6 +816,12 @@ BAG_PID=""
 WEB_PID=""
 WEB_WATCH_PID=""
 BRIDGE_PID=""
+WORKER_PID=""
+WORKER_PY=""
+WORKER_STATE_DIR=""
+WORKER_LOG=""
+WORKER_STATUS=""
+POST_PY=""
 WEB_API="http://127.0.0.1:${WEB_PORT}"
 SHUTTING_DOWN=0
 RECORD_FAILED=0
@@ -888,6 +916,247 @@ write_report() {
   fi
 }
 
+# Pick a Python 3 that can import numpy and tifffile (the same packages the
+# dashboard DSM export and post_record_dsm.py need).  Never activates a venv or
+# installs anything.  Sets POST_PY on success; returns 1 when none works.
+post_python3() {
+  [ -n "${POST_PY:-}" ] && return 0
+  local cand py=""
+  for cand in "${LIDAR_POST_PYTHON3:-}" \
+              "$(type lidar_python3 >/dev/null 2>&1 && lidar_python3 2>/dev/null || true)" \
+              /usr/bin/python3 \
+              "$(command -v python3 2>/dev/null || true)"; do
+    [ -n "$cand" ] || continue
+    if command -v "$cand" >/dev/null 2>&1 && \
+       "$cand" -c 'import numpy, tifffile' >/dev/null 2>&1; then
+      py="$cand"
+      break
+    fi
+  done
+  [ -n "$py" ] || return 1
+  POST_PY="$py"
+  return 0
+}
+
+pid_alive() {
+  # kill -0 is also true for an unreaped zombie; treat /proc state Z/X as dead.
+  local pid="$1" state
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [ -r "/proc/$pid/stat" ]; then
+    state="$(awk '{ sub(/^.*\) /, ""); print substr($0, 1, 1) }' \
+               "/proc/$pid/stat" 2>/dev/null || true)"
+    case "$state" in
+      Z|X|x) return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+start_incremental_dsm() {
+  # Low-priority incremental DSM worker for live sessions (GPS present).  Runs
+  # independently of the recorder; failure is never fatal to the recording.
+  # Not added to PIDS: shutdown_all deliberately handles it separately.
+  [ "$POST_DSM" = "1" ] || return 0
+  [ -z "$REPLAY_BAG" ] || return 0
+  [ "$NO_GPS" != "1" ] || return 0
+  if [ ! -f "$INCREMENTAL_SCRIPT" ]; then
+    log "WARNING: dsm-incremental: $INCREMENTAL_SCRIPT missing; batch DSM will run after recording"
+    return 0
+  fi
+  if [ -z "$GPS_PID" ] || [ ! -f "$SESSION/gps.csv" ]; then
+    log "dsm-incremental: not started (GPS logger unavailable); batch DSM will run after recording"
+    return 0
+  fi
+  if ! post_python3; then
+    log "WARNING: dsm-incremental: no Python 3 with numpy+tifffile found (set LIDAR_POST_PYTHON3); batch DSM will be tried after recording"
+    return 0
+  fi
+  WORKER_PY="$POST_PY"
+  WORKER_STATE_DIR="$SESSION/.dsm_incremental"
+  WORKER_LOG="$SESSION/dsm_incremental.log"
+  WORKER_STATUS="$WORKER_STATE_DIR/worker_status.json"
+  mkdir -p "$WORKER_STATE_DIR"
+  chmod 777 "$WORKER_STATE_DIR" 2>/dev/null || true
+
+  local cmd=()
+  if [ -n "${RECORD_DSM_TASKSET:-}" ] && command -v taskset >/dev/null 2>&1; then
+    cmd+=(taskset -c "$RECORD_DSM_TASKSET")
+  fi
+  if command -v ionice >/dev/null 2>&1; then
+    cmd+=(ionice -c3)
+  fi
+  cmd+=(nice -n 19)
+  local wargs=("$SESSION" --state-dir "$WORKER_STATE_DIR")
+  if [ -n "$POST_DEG" ]; then
+    wargs+=(--deg "$POST_DEG")
+  fi
+  cmd+=("$WORKER_PY" "$INCREMENTAL_SCRIPT" "${wargs[@]}")
+  log "dsm-incremental: worker starting (nice 19, idle I/O, state: $WORKER_STATE_DIR, log: $WORKER_LOG)"
+  OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    NUMEXPR_NUM_THREADS=1 "${cmd[@]}" >>"$WORKER_LOG" 2>&1 &
+  WORKER_PID=$!
+  sleep 0.2
+  if ! pid_alive "$WORKER_PID"; then
+    log "WARNING: dsm-incremental: worker exited immediately (see $WORKER_LOG); batch DSM will run after recording"
+    wait "$WORKER_PID" 2>/dev/null || true
+    WORKER_PID=""
+  fi
+}
+
+stop_incremental_worker() {
+  [ -n "$WORKER_PID" ] || return 0
+  if pid_alive "$WORKER_PID"; then
+    kill -TERM "$WORKER_PID" 2>/dev/null || true
+    local i
+    for i in $(seq 1 10); do
+      pid_alive "$WORKER_PID" || break
+      sleep 0.5
+    done
+    if pid_alive "$WORKER_PID"; then
+      kill -KILL "$WORKER_PID" 2>/dev/null || true
+    fi
+  fi
+  wait "$WORKER_PID" 2>/dev/null || true
+  WORKER_PID=""
+}
+
+write_incremental_finalize_flag() {
+  local tmp="$WORKER_STATE_DIR/.FINALIZE.tmp.$$"
+  : > "$tmp"
+  mv -f "$tmp" "$WORKER_STATE_DIR/FINALIZE"
+}
+
+incremental_status_line() {
+  "$POST_PY" - "$WORKER_STATUS" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception as exc:
+    print("status unavailable (%s)" % exc)
+    raise SystemExit(0)
+t = d.get("timing") or {}
+def num(v, default=0.0):
+    try:
+        return float(v)
+    except Exception:
+        return default
+print("chunks=%s state_triples=%s state=%.2fMB "
+      "total_dsm_time=%.2fs (chunks %.2fs + finalize %.2fs) "
+      "worker_wall=%.2fs cpu_user=%.2fs cpu_sys=%.2fs max_rss=%.1fMB" % (
+          d.get("chunks_processed", "?"),
+          d.get("state_triples", "?"),
+          num(d.get("state_bytes")) / 1048576.0,
+          num(t.get("total_dsm_s")),
+          num(t.get("chunk_processing_s")),
+          num(t.get("finalize_s")),
+          num(t.get("wall_s")),
+          num(d.get("cpu_user_s")),
+          num(d.get("cpu_sys_s")),
+          num(d.get("max_rss_kb")) / 1024.0))
+PY
+}
+
+run_incremental_dsm() {
+  # Complete the incremental DSM after the recorder/GPS files are closed.
+  # Returns 0 only on verified success (state success=true and dsm_geo.tif
+  # present); otherwise preserves the state folder and returns 1 so the caller
+  # runs the existing batch post_record_dsm.py as fallback.
+  [ -n "$SESSION" ] && [ -d "$SESSION" ] || return 1
+  [ -n "$WORKER_STATE_DIR" ] || WORKER_STATE_DIR="$SESSION/.dsm_incremental"
+  [ -n "$WORKER_LOG" ] || WORKER_LOG="$SESSION/dsm_incremental.log"
+  [ -n "$WORKER_STATUS" ] || WORKER_STATUS="$WORKER_STATE_DIR/worker_status.json"
+
+  local chunks gps_rows
+  chunks=$(find "$SESSION" -maxdepth 1 -name 'chunk_*.pcd' 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${chunks:-0}" -lt 1 ]; then
+    stop_incremental_worker
+    return 1
+  fi
+  gps_rows=0
+  if [ -f "$SESSION/gps.csv" ]; then
+    gps_rows=$(awk 'END{print (NR > 1 ? NR - 1 : 0)}' "$SESSION/gps.csv" 2>/dev/null || echo 0)
+  fi
+  if [ "${gps_rows:-0}" -lt 1 ]; then
+    log "dsm-incremental: skipped (no GPS fixes); stopping worker"
+    stop_incremental_worker
+    return 1
+  fi
+  if ! post_python3; then
+    log "WARNING: dsm-incremental: no Python 3 with numpy+tifffile; stopping worker"
+    stop_incremental_worker
+    return 1
+  fi
+
+  local worker_rc=0
+  if [ -n "$WORKER_PID" ] && pid_alive "$WORKER_PID"; then
+    log "dsm-incremental: finalizing (draining remaining chunks, then corridor/voxel/rank merge + georef + raster + previews)"
+    write_incremental_finalize_flag
+    local waited=0
+    while pid_alive "$WORKER_PID"; do
+      if [ "$waited" -ge "$DSM_WAIT_TIMEOUT" ]; then
+        log "WARNING: dsm-incremental: worker did not finish within ${DSM_WAIT_TIMEOUT}s; stopping it"
+        kill -TERM "$WORKER_PID" 2>/dev/null || true
+        local k
+        for k in $(seq 1 10); do
+          pid_alive "$WORKER_PID" || break
+          sleep 0.5
+        done
+        pid_alive "$WORKER_PID" && kill -KILL "$WORKER_PID" 2>/dev/null || true
+        wait "$WORKER_PID" 2>/dev/null || true
+        WORKER_PID=""
+        return 1
+      fi
+      sleep 1
+      waited=$((waited + 1))
+    done
+    wait "$WORKER_PID" || worker_rc=$?
+    WORKER_PID=""
+  elif [ -f "$WORKER_STATE_DIR/state.npz" ]; then
+    log "dsm-incremental: worker is not running; resuming finalization from saved state (crash recovery)"
+    local cmd=()
+    if [ -n "${RECORD_DSM_TASKSET:-}" ] && command -v taskset >/dev/null 2>&1; then
+      cmd+=(taskset -c "$RECORD_DSM_TASKSET")
+    fi
+    if command -v ionice >/dev/null 2>&1; then
+      cmd+=(ionice -c3)
+    fi
+    cmd+=(nice -n 19)
+    local wargs=("$SESSION" --state-dir "$WORKER_STATE_DIR" --finalize)
+    if [ -n "$POST_DEG" ]; then
+      wargs+=(--deg "$POST_DEG")
+    fi
+    cmd+=("$POST_PY" "$INCREMENTAL_SCRIPT" "${wargs[@]}")
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+      NUMEXPR_NUM_THREADS=1 "${cmd[@]}" >>"$WORKER_LOG" 2>&1 || worker_rc=$?
+  else
+    log "WARNING: dsm-incremental: no state found in $WORKER_STATE_DIR"
+    return 1
+  fi
+
+  local status_ok=""
+  if [ -f "$WORKER_STATUS" ]; then
+    status_ok="$(grep -c '"success": true' "$WORKER_STATUS" 2>/dev/null || true)"
+  fi
+  if [ "$worker_rc" -eq 0 ] && [ "$status_ok" = "1" ] && [ -f "$SESSION/dsm_geo.tif" ]; then
+    local _line _bytes
+    _line="$(incremental_status_line)"
+    log "dsm-incremental: SUCCESS - ${_line:-chunks=$chunks}"
+    log "dsm-incremental: state kept in $WORKER_STATE_DIR (state.npz + worker_status.json; log: dsm_incremental.log)"
+    _bytes=$(stat -c %s "$SESSION/dsm_geo.tif" 2>/dev/null || echo 0)
+    log "dsm: wrote $SESSION/dsm_geo.tif (${_bytes} bytes), $SESSION/dsm_geo.json, $SESSION/dsm_geo_top.png, $SESSION/dsm_geo_iso.png"
+    if [ -f "$SESSION/dsm_geo.log" ]; then
+      grep '^\[post_dsm\] WARNING:' "$SESSION/dsm_geo.log" 2>/dev/null \
+        | sed 's/^\[post_dsm\] /dsm: /' \
+        | while IFS= read -r _w; do log "$_w"; done || true
+    fi
+    unset _line _bytes
+    return 0
+  fi
+  log "WARNING: dsm-incremental: finalization failed (worker rc $worker_rc; see $WORKER_LOG)"
+  return 1
+}
+
 run_post_dsm() {
   # Post-record georeferenced DSM, written into the same session folder next
   # to the dataset (dsm_geo.tif + dsm_geo.json + dsm_geo.log).  Strictly
@@ -930,22 +1199,11 @@ run_post_dsm() {
 
   # Pick a Python 3 that can import numpy and tifffile (the same packages the
   # dashboard DSM export needs).  Never activates a venv or installs anything.
-  local cand py=""
-  for cand in "${LIDAR_POST_PYTHON3:-}" \
-              "$(type lidar_python3 >/dev/null 2>&1 && lidar_python3 2>/dev/null || true)" \
-              /usr/bin/python3 \
-              "$(command -v python3 2>/dev/null || true)"; do
-    [ -n "$cand" ] || continue
-    if command -v "$cand" >/dev/null 2>&1 && \
-       "$cand" -c 'import numpy, tifffile' >/dev/null 2>&1; then
-      py="$cand"
-      break
-    fi
-  done
-  if [ -z "$py" ]; then
+  if ! post_python3; then
     log "WARNING: dsm: no Python 3 with numpy+tifffile found (set LIDAR_POST_PYTHON3); skipping post-record DSM"
     return 0
   fi
+  local py="$POST_PY"
 
   log "dsm: generating georeferenced DSM + PNG previews (python3: $py, log: $SESSION/dsm_geo.log)"
   # post_record_dsm.py writes <session>/dsm_geo.log itself; its stdout/stderr
@@ -1258,7 +1516,20 @@ shutdown_all() {
 
   # 5. Post-record georeferenced DSM, after recording/GPS files are closed
   #    and before summary/permissions so the outputs are listed and readable.
-  run_post_dsm
+  #    Incremental state (if worker was started) finalizes first; the existing
+  #    batch tools/post_record_dsm.py is the intact fallback on any failure.
+  if [ "$POST_DSM" = "1" ] && [ -z "$REPLAY_BAG" ] && [ "$NO_GPS" != "1" ] \
+     && { [ -n "$WORKER_PID" ] || [ -n "$WORKER_STATE_DIR" ] \
+          || [ -f "$SESSION/.dsm_incremental/state.npz" ]; }; then
+    if run_incremental_dsm; then
+      :
+    else
+      log "WARNING: dsm-incremental: falling back to batch post_record_dsm.py (state kept in $SESSION/.dsm_incremental)"
+      run_post_dsm
+    fi
+  else
+    run_post_dsm
+  fi
 
   summary
   finalize_permissions
@@ -1359,6 +1630,11 @@ else
     unset _gps_rows _i _gps_py
   fi
 fi
+
+# Start the low-priority incremental DSM worker once GPS is confirmed present
+# (live mode only; needs the GPS logger's whole-session gps.csv).  It reads
+# closed chunks independently while the pipeline continues.
+start_incremental_dsm
 
 # ---------------------------------------------------------------------------
 # ROS master (reuse one that is already running)

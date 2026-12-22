@@ -4968,3 +4968,26 @@ throughput ceiling.
 - Batch fallback remains `tools/post_record_dsm.py` and is unchanged; changes
   are uncommitted in the working tree (`tools/incremental_dsm.py` new,
   `scripts/start_record.sh` modified).
+
+## Validation completed on Nano (2026-12-22)
+
+Synced `tools/post_record_dsm.py` (`e94e41f0a57f1801ca82aa7f6da61bfc`),
+`tools/incremental_dsm.py` (`421ebd2da208e94d24b689d48c33194a`) and
+`scripts/start_record.sh` (`8c67c50103c00a039a6ea077735e99fb`) to
+`~/sayooj/LiDARdashboard`; `python3 -m py_compile` and `bash -n` clean there.
+
+Real-session check on `2026-12-21/12-07-09` (temp `--out-prefix`, removed
+afterwards; existing `dsm_geo.*` untouched):
+
+- existing `--deg=90` `dsm_geo.tif`: 62,420 bytes, md5
+  `206874020c34b204d5e60fae49bac6aa`;
+- no `--deg`: `mode=calibrated_default_heading`, heading 90.0, rotation -90.0,
+  source `calibrated default (no --deg)`, **byte-identical** GeoTIFF
+  (md5 `206874020c34b204d5e60fae49bac6aa`), 37.7 s (batch);
+- `--deg=0`: same mode/heading/rotation, source `calibrated default (--deg=0)`,
+  **byte-identical** GeoTIFF (same md5);
+- incremental finalizer (`incremental_dsm.py --finalize`, fresh temp state):
+  processed 11 chunks, 4.4 s finalize / 32.8 s total, same mode/heading/rotation,
+  **byte-identical** GeoTIFF (same md5);
+- `parameters.calibrated_default_heading_deg = 90.0` present in both batch and
+  incremental JSON.

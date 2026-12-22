@@ -101,15 +101,15 @@
 #                             It runs automatically after a clean --live stop
 #                             when GPS was recorded; a DSM failure never fails
 #                             the recording.
-#   --deg <degrees>           compass heading of the LiDAR forward direction,
-#                             degrees clockwise from true north (0=north,
-#                             90=east, 180=south, 270=west), e.g. --deg=270 or
-#                             --deg=270degree.  Passed to post_record_dsm.py;
-#                             use it for stationary sessions where the sensor
-#                             cannot move and GPS cannot recover the heading.
-#                             It overrides the GPS/SLAM heading fit.  The SLAM
-#                             map +Y axis is LiDAR forward; map +X is 90 deg
-#                             clockwise from forward.
+#   --deg <degrees>           compass heading of the LiDAR forward (+Y in the
+#                             SLAM map) direction, degrees clockwise from true
+#                             north (0=north, 90=east, 180=south, 270=west),
+#                             e.g. --deg=270 or --deg=270degree.  Passed to
+#                             post_record_dsm.py and the incremental worker.
+#                             Omit it or pass 0 to use the calibrated default
+#                             heading (90 deg) for stationary sessions; an
+#                             explicit nonzero value overrides the GPS/SLAM
+#                             trajectory fit.
 #   --replay <bag>            VALIDATION ONLY: feed /livox/lidar and /livox/imu
 #                             from a bag instead of the physical sensor, so the
 #                             whole recording path can be tested without

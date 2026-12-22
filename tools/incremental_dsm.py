@@ -633,6 +633,8 @@ def _write_outputs(session, args, surface, meta, state_dir, status,
                 "min_slam_motion_m": args.min_slam_motion,
                 "max_fit_rms_m": args.max_fit_rms,
                 "deg_heading": args.deg,
+                "calibrated_default_heading_deg":
+                    post.CALIBRATED_DEFAULT_HEADING_DEG,
                 "surface": "dsm",
                 "ground_classification": "none",
             },
@@ -790,7 +792,11 @@ def parse_args(argv=None):
     parser.add_argument("--deg", type=post.parse_deg_value, default=None,
                         metavar="DEG",
                         help="compass heading of LiDAR forward clockwise "
-                             "from true north (same as post_record_dsm.py)")
+                             "from true north (same as post_record_dsm.py). "
+                             "Omit or pass 0 for the calibrated default "
+                             "(%.0f deg) when GPS/SLAM motion cannot recover "
+                             "the heading."
+                             % post.CALIBRATED_DEFAULT_HEADING_DEG)
     parser.add_argument("--out-prefix", default="dsm_geo",
                         help="output basename in the session folder "
                              "(default dsm_geo)")

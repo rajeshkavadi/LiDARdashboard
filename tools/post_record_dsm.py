@@ -39,6 +39,12 @@ Pipeline (NumPy only; no PDAL, no SMRF, no ground classification):
            stationary sessions where the sensor cannot be moved; overrides the
            trajectory fit and anchor-only default.  The map stays anchored at
            the median GPS fix.
+         - calibrated default heading: when --deg is omitted or 0 and the
+           GPS/SLAM trajectory fit cannot recover the heading (static map),
+           use CALIBRATED_DEFAULT_HEADING_DEG (90 deg) instead of assuming the
+           SLAM +Y axis is north.  This matches the field procedure of pointing
+           the same physical reference face of the LiDAR to true north.
+           Moving sessions still use the GPS/SLAM trajectory fit.
     5. rotate/resample the cell grid onto a north-up UTM raster and write the
        GeoTIFF with standard ModelPixelScale / ModelTiepoint / GeoKey tags.
 
@@ -74,6 +80,17 @@ import dem_service  # noqa: E402
 
 NODATA = dem_service.NODATA
 SCHEMA = "post_record_geodsm/1"
+
+# Operator calibration for the standard field setup: a fixed reference face of
+# the LiDAR is pointed at true north at session start.  In the SLAM map frame
+# +Y is the tool's "LiDAR forward" axis; for that reference face +Y points
+# 90 deg clockwise from north when the reference face points north.  Hence no
+# --deg (or --deg=0) means heading 90 deg for stationary sessions, not literal
+# SLAM +Y = north.  Validated on session 2026-12-21/12-07-09: default H=0
+# showed true north to the west; H=90 (+90 deg) produces the operator-confirmed
+# orientation (equivalent to their 270 deg counter-clockwise post-rotation of
+# the default raster).
+CALIBRATED_DEFAULT_HEADING_DEG = 90.0
 
 # 21-bit signed-safe axis packing, same layout as webapp/dem_service.py.
 _AXIS_BITS = 21
@@ -732,11 +749,26 @@ def georeference(session_dir, surface, args):
     vertical_offset = float(np.median(gps_alt - slam_z))
     warnings = []
     notes = []
-    if getattr(args, "deg", None) is not None:
-        # Explicit user-supplied heading of the LiDAR forward (map +X)
-        # direction, clockwise from true north.  Used for stationary sessions
-        # where GPS/SLAM motion cannot recover the heading.
-        heading = float(args.deg) % 360.0
+    raw_deg = getattr(args, "deg", None)
+    manual_heading = None
+    manual_source = None
+    if raw_deg is not None:
+        raw_heading = float(raw_deg) % 360.0
+        if raw_heading != 0.0:
+            manual_heading = raw_heading
+            manual_source = "manual (--deg)"
+        elif fit["mode"] == "anchor_only":
+            # --deg=0 means "use the calibrated default heading".
+            manual_heading = CALIBRATED_DEFAULT_HEADING_DEG
+            manual_source = "calibrated default (--deg=0)"
+    elif fit["mode"] == "anchor_only":
+        manual_heading = CALIBRATED_DEFAULT_HEADING_DEG
+        manual_source = "calibrated default (no --deg)"
+    if manual_heading is not None:
+        # Explicit user-supplied heading, or the calibrated default heading for
+        # static sessions when --deg is omitted/0.  Used for stationary
+        # sessions where GPS/SLAM motion cannot recover the map heading.
+        heading = float(manual_heading) % 360.0
         r = manual_heading_matrix(heading)
         anchor_lat = float(np.median(gps["lat"][matched_idx])) if matched \
             else float(np.median(gps["lat"]))
@@ -755,15 +787,17 @@ def georeference(session_dir, surface, args):
             angle = 180.0
         fit["trajectory_fit_mode"] = fit.get("mode")
         fit["trajectory_fit_fallback_reason"] = fit.get("fallback_reason")
-        fit["mode"] = "manual_heading"
-        fit["quality"] = "manual"
+        is_manual = manual_source.startswith("manual")
+        fit["mode"] = "manual_heading" if is_manual \
+            else "calibrated_default_heading"
+        fit["quality"] = "manual" if is_manual else "calibrated default"
         fit["rotation_deg"] = float(angle)
         fit["translation_utm"] = [float(t[0]), float(t[1])]
         fit["rms_m"] = None
         fit["inlier_count"] = 0
         fit["yaw_assumed_deg"] = None
         fit["heading_deg_from_north"] = float(heading)
-        fit["heading_source"] = "manual (--deg)"
+        fit["heading_source"] = manual_source
         fit["heading_convention"] = (
             "compass heading of the LiDAR forward direction, degrees clockwise "
             "from true north (0=N, 90=E, 180=S, 270=W); SLAM map +Y is LiDAR "
@@ -779,19 +813,33 @@ def georeference(session_dir, surface, args):
                                          float(slam_anchor[1])],
         }
         fit["fallback_reason"] = None
-        warnings.append(
-            "Georeferencing uses a MANUAL heading: LiDAR forward direction "
-            "is assumed %.2f deg clockwise from true north (--deg). The map "
-            "is anchored at the median GPS fix; the heading is user-supplied "
-            "and not verified from GPS/SLAM motion."
-            % heading)
-        notes.append(
-            "Manual heading supplied with --deg (%.2f deg clockwise from "
-            "north); this overrides the GPS/SLAM trajectory fit and the "
-            "anchor-only default." % heading)
+        if is_manual:
+            warnings.append(
+                "Georeferencing uses a MANUAL heading: LiDAR forward direction "
+                "is assumed %.2f deg clockwise from true north (--deg). The map "
+                "is anchored at the median GPS fix; the heading is user-supplied "
+                "and not verified from GPS/SLAM motion."
+                % heading)
+            notes.append(
+                "Manual heading supplied with --deg (%.2f deg clockwise from "
+                "north); this overrides the GPS/SLAM trajectory fit and the "
+                "anchor-only default." % heading)
+        else:
+            warnings.append(
+                "Georeferencing uses the CALIBRATED DEFAULT heading: LiDAR "
+                "forward direction is assumed %.2f deg clockwise from true "
+                "north (%s). The map is anchored at the median GPS fix; the "
+                "heading is the calibrated reference-face-north assumption and "
+                "not verified from GPS/SLAM motion."
+                % (heading, manual_source))
+            notes.append(
+                "Calibrated default heading %.2f deg clockwise from north "
+                "applied because GPS/SLAM motion cannot recover the heading "
+                "(%s). Pass an explicit nonzero --deg to override."
+                % (heading, manual_source))
     elif fit["mode"] == "anchor_only":
-        # Static / degenerate SLAM: anchor at the median matched GPS position
-        # and keep map +X = easting, +Y = northing (heading unobservable).
+        # Defensive fallback (should not be reached now that anchor_only uses
+        # the calibrated default heading above).
         anchor_lat = float(np.median(gps["lat"][matched_idx])) if matched \
             else float(np.median(gps["lat"]))
         anchor_lon = float(np.median(gps["lon"][matched_idx])) if matched \
@@ -1199,14 +1247,18 @@ def _georef_headline(geo):
                     ("%.2f" % fit["rms_m"]) if fit.get("rms_m") is not None
                     else "N/A"))
         tone = (120, 230, 160)
-    elif fit["mode"] == "manual_heading":
+    elif fit["mode"] in ("manual_heading", "calibrated_default_heading"):
         line2 = ("EPSG:%d (WGS84 / UTM %d%s) | %.2f M/PX | %d VALID CELLS"
                  % (epsg, zone, hem, geo.get("resolution", 0.0) or 0.0,
                     geo.get("valid_cells", 0) or 0))
         heading = fit.get("heading_deg_from_north", 0.0)
         heading = float(heading) if heading is not None else 0.0
-        line3 = ("GEOREF: MANUAL HEADING | LIDAR FWD %.2f DEG CW FROM N"
-                 % heading)
+        if fit["mode"] == "manual_heading":
+            label = "MANUAL HEADING"
+        else:
+            label = "DEFAULT HEADING (CALIBRATED)"
+        line3 = ("GEOREF: %s | LIDAR FWD %.2f DEG CW FROM N"
+                 % (label, heading))
         tone = (140, 200, 255)
     else:
         line2 = ("EPSG:%d (WGS84 / UTM %d%s) | %.2f M/PX | %d VALID CELLS"
@@ -1607,15 +1659,18 @@ def parse_args(argv=None):
                         help="maximum GPS/SLAM fit RMS in metres (default 5)")
     parser.add_argument("--deg", type=parse_deg_value, default=None,
                         metavar="DEG",
-                        help="compass heading of the LiDAR forward direction "
-                             "in degrees clockwise from true north "
-                             "(0=north, 90=east, 180=south, 270=west), e.g. "
-                             "--deg=270 or --deg=270degree.  For stationary "
-                             "sessions where GPS/SLAM motion cannot recover "
-                             "the heading; overrides the trajectory fit and "
-                             "anchor-only default.  The SLAM map +Y axis is "
-                             "LiDAR forward; map +X is 90 deg clockwise from "
-                             "forward.")
+                        help="compass heading of the LiDAR forward (+Y in the "
+                             "SLAM map) direction in degrees clockwise from "
+                             "true north (0=north, 90=east, 180=south, "
+                             "270=west), e.g. --deg=270 or --deg=270degree.  "
+                             "For stationary sessions where GPS/SLAM motion "
+                             "cannot recover the heading; an explicit nonzero "
+                             "value overrides the trajectory fit.  Omit it or "
+                             "pass 0 to use the calibrated default heading "
+                             "(%.0f deg clockwise from north) when the "
+                             "trajectory fit cannot recover the heading; "
+                             "moving sessions still use the GPS/SLAM fit."
+                             % CALIBRATED_DEFAULT_HEADING_DEG)
     parser.add_argument("--out-prefix", default="dsm_geo",
                         help="output basename in the session folder "
                              "(default dsm_geo -> dsm_geo.tif / dsm_geo.json)")
@@ -1730,6 +1785,8 @@ def main(argv=None):
                 "min_slam_motion_m": args.min_slam_motion,
                 "max_fit_rms_m": args.max_fit_rms,
                 "deg_heading": args.deg,
+                "calibrated_default_heading_deg":
+                    CALIBRATED_DEFAULT_HEADING_DEG,
                 "surface": "dsm",
                 "ground_classification": "none",
             },

@@ -89,7 +89,7 @@
           <div class="metric" id="metric-ws">Disconnected</div>
           <dl class="kv">
             <div><dt>Browser clients</dt><dd id="kv-clients">0</dd></div>
-            <div><dt>Endpoints</dt><dd>{% if live_only %}/ws/points{% else %}/ws/points · /ws/map · /ws/dem{% endif %}</dd></div>
+            <div><dt>Endpoints</dt><dd>{% if live_only %}/ws/points · /api/dsm/live{% else %}/ws/points · /ws/map · /ws/dem{% endif %}</dd></div>
             <div><dt>Protocol</dt><dd id="kv-wsproto">—</dd></div>
           </dl>
         </article>
@@ -118,16 +118,17 @@
           <p class="hint">Incremental tiles from FAST-LIO2; complete map is never re-sent per frame.</p>
         </article>
 
-        <article class="card live-only-hide">
+        <article class="card">
           <div class="card-head"><h2>DSM</h2><span class="badge" id="badge-dem">—</span></div>
           <div class="metric" id="metric-dem">Idle</div>
           <dl class="kv">
             <div><dt>Resolution</dt><dd id="kv-dem-res">—</dd></div>
             <div><dt>DSM cells</dt><dd id="kv-dem-ground">0</dd></div>
-            <div><dt>Batches</dt><dd id="kv-dem-tiles">0</dd></div>
+            <div><dt>{% if live_only %}Chunks built{% else %}Batches{% endif %}</dt><dd id="kv-dem-tiles">0</dd></div>
             <div><dt>Elevation range</dt><dd id="kv-dem-range">—</dd></div>
             <div><dt>Coordinates</dt><dd id="kv-dem-mode">LOCALIZED</dd></div>
           </dl>
+          {% if live_only %}<p class="hint">Preview rebuilt from each closed chunk; the exact GeoTIFF is written to the session folder when the recording stops.</p>{% endif %}
         </article>
 
         <article class="card">
@@ -266,12 +267,14 @@ rostopic hz /livox/imu</code></pre>
           <span class="dem-chip"><b id="dem-min">—</b> min elev</span>
           <span class="dem-chip"><b id="dem-max">—</b> max elev</span>
           <span class="dem-chip"><b id="dem-ground">0</b> dsm cells</span>
-          <span class="dem-chip"><b id="dem-tiles">0</b> batches</span>
+          <span class="dem-chip"><b id="dem-tiles">0</b> {% if live_only %}chunks{% else %}batches{% endif %}</span>
           <span class="dem-chip coord"><b id="dem-mode">LOCALIZED</b> coordinates</span>
         </div>
         <div class="dem-actions">
+          {% if not live_only %}
           <a class="tool-btn" href="/api/dem/export.tif">DSM GeoTIFF</a>
           <a class="tool-btn" href="/api/dem/export.json">Metadata</a>
+          {% endif %}
         </div>
       </div>
 
@@ -279,7 +282,7 @@ rostopic hz /livox/imu</code></pre>
         <canvas id="dem-canvas"></canvas>
         <div class="hud hud-top-left">
           <span class="view-readout">DSM · LOCALIZED</span>
-          <span class="hud-sub" id="dem-sub">incremental surface from FAST-LIO2 global points</span>
+          <span class="hud-sub" id="dem-sub">{% if live_only %}live surface built from closed recording chunks{% else %}incremental surface from FAST-LIO2 global points{% endif %}</span>
         </div>
         <div class="hud hud-top-right">
           <span class="hud-stat"><b id="dem-hud-ground">0</b> cells</span>
@@ -297,8 +300,8 @@ rostopic hz /livox/imu</code></pre>
         </div>
         <div class="canvas-overlay" id="dem-overlay">
           <div class="spinner"></div>
-          <p id="dem-overlay-text">Waiting for the DSM service…</p>
-          <small id="dem-overlay-hint">Start <code>scripts/start_dem.sh</code> after FAST-LIO2 is mapping.</small>
+          <p id="dem-overlay-text">{% if live_only %}Waiting for the first closed chunk…{% else %}Waiting for the DSM service…{% endif %}</p>
+          <small id="dem-overlay-hint">{% if live_only %}The live DSM is rebuilt after each chunk (default 60 s).{% else %}Start <code>scripts/start_dem.sh</code> after FAST-LIO2 is mapping.{% endif %}</small>
         </div>
       </div>
     </section>

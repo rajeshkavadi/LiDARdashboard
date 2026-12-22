@@ -15,16 +15,19 @@
 #      build was compiled for (--custommsg),
 #   3. record_session.py, which writes one PCD + IMU CSV + odometry CSV per
 #      chunk (60 s by default) under ~/sayooj/sensor_recording/<date>/<time>/,
-#   4. the stripped-down web UI (live point-cloud view only): Flask, the ROS
-#      live bridge and the Cloudflare tunnel.  The printed links are the local
-#      URL, the same-LAN URL and the Cloudflare public URL.
+#   4. the stripped-down web UI: Flask, the ROS live bridge and the Cloudflare
+#      tunnel.  The printed links are the local URL, the same-LAN URL and the
+#      Cloudflare public URL.
 #
-# The web UI has LIVE VIEW only (front/back/left/right/top/free, colour and
-# max-points controls).  The GLOBAL MAP and DSM are disabled: no map exporter,
-# no map ingest (port 8766) and no DSM worker are started.  Use --no-web (or
-# RECORD_NO_WEB=1) to record without the web UI.  RViz and the built-in ICP
-# backend are not started.  The backend is pinned to FAST-LIO2 and the actual
-# running binary is verified before the recorder is allowed to open a file.
+# The web UI has LIVE VIEW (front/back/left/right/top/free, colour and
+# max-points controls) and a DSM tab.  There is no map exporter and no map
+# ingest (port 8766): the GLOBAL MAP is disabled.  The DSM tab renders the
+# live preview snapshot that the incremental DSM worker publishes after each
+# closed chunk (/api/dsm/live); the exact GeoTIFF is still written to the
+# session folder when the recording stops.  Use --no-web (or RECORD_NO_WEB=1)
+# to record without the web UI.  RViz and the built-in ICP backend are not
+# started.  The backend is pinned to FAST-LIO2 and the actual running binary
+# is verified before the recorder is allowed to open a file.
 #
 # Run it as your normal user.  Only the sensor network setup inside
 # start_live.sh needs sudo, and it uses `sudo -n` for that.  A root run is
@@ -107,7 +110,7 @@
 #                             e.g. --deg=270 or --deg=270degree.  Passed to
 #                             post_record_dsm.py and the incremental worker.
 #                             Omit it or pass 0 to use the calibrated default
-#                             heading (90 deg) for stationary sessions; an
+#                             heading (270 deg) for stationary sessions; an
 #                             explicit nonzero value overrides the GPS/SLAM
 #                             trajectory fit.
 #   --replay <bag>            VALIDATION ONLY: feed /livox/lidar and /livox/imu
@@ -993,6 +996,7 @@ start_incremental_dsm() {
   fi
   cmd+=("$WORKER_PY" "$INCREMENTAL_SCRIPT" "${wargs[@]}")
   log "dsm-incremental: worker starting (nice 19, idle I/O, state: $WORKER_STATE_DIR, log: $WORKER_LOG)"
+  log "dsm-incremental: live preview -> DSM tab (/api/dsm/live), rebuilt per chunk"
   OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
     NUMEXPR_NUM_THREADS=1 "${cmd[@]}" >>"$WORKER_LOG" 2>&1 &
   WORKER_PID=$!
@@ -1367,6 +1371,11 @@ start_web_ui() {
   [ "$NO_WEB" = "1" ] && return 0
   local args=(--live-only --host "$WEB_HOST" --port "$WEB_PORT"
               --ingest-port "$INGEST_PORT")
+  # The incremental DSM worker publishes an LVD1 preview snapshot after each
+  # closed chunk; the DSM tab renders it (no DemService in recording mode).
+  if [ "$POST_DSM" = "1" ] && [ -z "$REPLAY_BAG" ] && [ "$NO_GPS" != "1" ]; then
+    args+=(--live-dsm "$SESSION/.dsm_incremental/dsm_live.bin")
+  fi
   if [ "${NO_TUNNEL:-0}" = "1" ]; then
     args+=(--no-tunnel)
   fi

@@ -30,6 +30,7 @@
     demConnected: false,
     demAttempts: 0,
     demReconnectTimer: null,
+    liveDsm: { etag: null, inflight: false, applied: 0 },
     lastFrameAt: 0,
     receivedFrames: 0,
     frameTimes: [],
@@ -133,7 +134,6 @@
   /* -------------------------------- tabs -------------------------------- */
 
   function switchTab(name) {
-    if (LIVE_ONLY && name === 'dem') return;
     state.tab = name;
     var tabs = document.querySelectorAll('.tab');
     for (var i = 0; i < tabs.length; i++) {
@@ -144,12 +144,14 @@
       panels[j].classList.toggle('active', panels[j].id === 'tab-' + name);
     }
     if (viewer) viewer.setActive(name === 'view');
-    if (demViewer && !LIVE_ONLY) demViewer.setActive(name === 'dem');
+    if (demViewer) demViewer.setActive(name === 'dem');
     if (name === 'view') {
       requestAnimationFrame(function () { viewer.resize(); });
     }
-    if (name === 'dem' && !LIVE_ONLY) {
+    if (name === 'dem') {
       requestAnimationFrame(function () { demViewer.resize(); });
+      // Recording mode: refresh immediately instead of waiting for the poll.
+      pollLiveDsm();
     }
   }
 
@@ -300,6 +302,38 @@
     };
   }
 
+  /* --------------------------- live DSM preview -------------------------- */
+  // Recording mode has no DemService.  tools/incremental_dsm.py publishes an
+  // LVD1 DEM_FULL snapshot after each closed chunk; poll it at a low rate and
+  // feed the existing DemViewer.  ETag/If-None-Match makes an unchanged poll
+  // a 304 with no body.
+  function pollLiveDsm() {
+    if (!LIVE_ONLY || !demViewer || state.liveDsm.inflight || document.hidden) return;
+    var live = state.liveDsm;
+    live.inflight = true;
+    var headers = {};
+    if (live.etag) headers['If-None-Match'] = live.etag;
+    fetch('/api/dsm/live', { cache: 'no-store', headers: headers })
+      .then(function (res) {
+        if (res.status === 304 || !res.ok) return null;
+        var etag = res.headers.get('ETag');
+        if (etag) live.etag = etag;
+        return res.arrayBuffer();
+      })
+      .then(function (buf) {
+        if (!buf || !buf.byteLength) return;
+        if (demViewer.applyMessage(buf)) {
+          live.applied += 1;
+          var hint = $('dem-overlay-hint');
+          if (hint && hint.textContent.indexOf('rebuilt') === -1) {
+            hint.textContent = 'Live preview updated; the exact GeoTIFF is written when the recording stops.';
+          }
+        }
+      })
+      .catch(function () { /* backend still starting; retry next tick */ })
+      .then(function () { live.inflight = false; });
+  }
+
   /* ------------------------------- status ------------------------------- */
 
   function pollStatus() {
@@ -419,7 +453,7 @@
       slamDot.classList.toggle('is-off', !slam.connected);
     }
 
-    // --- global map / DSM (hidden in live-only recording mode) ---
+    // --- global map (not available in live-only recording mode) ---
     if (!LIVE_ONLY) {
       setBadge($('badge-map'), map.points ? 'ACCUMULATING' : 'EMPTY',
         map.points ? 'ok' : 'warn');
@@ -428,24 +462,47 @@
       $('kv-map-traj-pts').textContent = fmtInt(map.trajectory_points);
       $('kv-map-dropped').textContent = fmtInt(map.dropped_points);
       $('kv-map-cap').textContent = fmtInt(map.max_points) + ' pts';
-
-      var demStatus = (dem.status || 'idle').toLowerCase();
-      setBadge($('badge-dem'), dem.has_grid ? demStatus.toUpperCase() : 'NO DATA',
-        dem.has_grid ? (demStatus === 'error' ? 'bad' : 'ok') : 'warn');
-      setMetric($('metric-dem'), dem.has_grid ? demStatus : 'Idle',
-        demStatus === 'error' ? 'bad' : (dem.has_grid ? 'ok' : 'warn'));
-      $('kv-dem-res').textContent = dem.resolution ? dem.resolution.toFixed(2) + ' m' : '—';
-      $('kv-dem-ground').textContent = fmtInt(dem.dsm_cells);
-      $('kv-dem-tiles').textContent = fmtInt(dem.batches);
-      $('kv-dem-range').textContent =
-        (dem.min_elevation !== null && dem.min_elevation !== undefined &&
-         dem.max_elevation !== null && dem.max_elevation !== undefined) ?
-          dem.min_elevation.toFixed(2) + ' … ' + dem.max_elevation.toFixed(2) + ' m' : '—';
-      $('kv-dem-mode').textContent = dem.coordinate_mode || 'LOCALIZED';
-
-      renderDemStatus(dem);
-      demViewer.setStats(dem);
     }
+
+    // --- DSM: DemService (normal) or the live recording preview ---
+    var demViewData;
+    if (LIVE_ONLY) {
+      var dl = data.dem_live;
+      var dlOk = !!(dl && dl.available && dl.cells);
+      var dlElev = (dl && dl.elevation) || {};
+      var dlGrid = (dl && dl.grid) || {};
+      demViewData = {
+        status: dlOk ? 'recording' : 'waiting',
+        has_grid: dlOk,
+        resolution: dlGrid.resolution || null,
+        dsm_cells: (dl && dl.cells) || 0,
+        batches: (dl && dl.chunks_processed) || 0,
+        min_elevation: (dlElev.min === undefined ? null : dlElev.min),
+        max_elevation: (dlElev.max === undefined ? null : dlElev.max),
+        coordinate_mode: 'LIVE PREVIEW'
+      };
+    } else {
+      demViewData = dem;
+    }
+    var demStatus = (demViewData.status || 'idle').toLowerCase();
+    setBadge($('badge-dem'),
+      demViewData.has_grid ? demStatus.toUpperCase() : 'NO DATA',
+      demViewData.has_grid ? (demStatus === 'error' ? 'bad' : 'ok') : 'warn');
+    setMetric($('metric-dem'), demViewData.has_grid ? demStatus : 'Idle',
+      demStatus === 'error' ? 'bad' : (demViewData.has_grid ? 'ok' : 'warn'));
+    $('kv-dem-res').textContent = demViewData.resolution ?
+      demViewData.resolution.toFixed(2) + ' m' : '—';
+    $('kv-dem-ground').textContent = fmtInt(demViewData.dsm_cells);
+    $('kv-dem-tiles').textContent = fmtInt(demViewData.batches);
+    $('kv-dem-range').textContent =
+      (demViewData.min_elevation !== null && demViewData.min_elevation !== undefined &&
+       demViewData.max_elevation !== null && demViewData.max_elevation !== undefined) ?
+        demViewData.min_elevation.toFixed(2) + ' … ' +
+        demViewData.max_elevation.toFixed(2) + ' m' : '—';
+    $('kv-dem-mode').textContent = demViewData.coordinate_mode || 'LOCALIZED';
+
+    renderDemStatus(demViewData);
+    demViewer.setStats(demViewData);
 
     // --- tunnel ---
     var tunnel = data.tunnel || {};
@@ -504,7 +561,8 @@
     $('dem-hud-status').textContent = status;
     var dot = $('dem-dot');
     if (dot) {
-      dot.classList.toggle('is-on', status === 'PROCESSING' || status === 'IDLE');
+      dot.classList.toggle('is-on', status === 'PROCESSING' ||
+        status === 'IDLE' || status === 'RECORDING');
       dot.classList.toggle('is-warn', status === 'WAITING' || status === 'STARTING');
       dot.classList.toggle('is-off', status === 'ERROR' || status === 'OFFLINE');
     }
@@ -520,6 +578,9 @@
     if (status === 'ERROR') {
       text.textContent = 'DSM processing error';
       hint.textContent = dem.error || 'Check the DSM service log.';
+    } else if (status === 'WAITING' && LIVE_ONLY) {
+      text.textContent = 'Waiting for the first closed chunk…';
+      hint.textContent = 'The live DSM is rebuilt after each chunk (default 60 s).';
     } else if (state.demConnected) {
       text.textContent = 'Waiting for DSM surface cells…';
       hint.textContent = 'FAST-LIO2 must be mapping; the DSM needs two batches per cell.';
@@ -738,26 +799,20 @@
       showViewerFailure(reason);
     }
 
-    if (LIVE_ONLY) {
+    // The DSM tab is available in both modes: DemService in the normal
+    // dashboard, the incremental recording preview in live-only mode.
+    try {
+      demViewer = new DemViewer($('dem-canvas'), { onStats: onDemStats });
+      demViewer.setActive(false);
+    } catch (err2) {
+      console.error('[lidar] DEM viewer failed to start:', err2);
       demViewer = {
         setActive: function () {}, resize: function () {}, setStats: function () {},
         applyMessage: function () { return false; }, reset: function () {},
         getRange: function () { return null; }
       };
-    } else {
-      try {
-        demViewer = new DemViewer($('dem-canvas'), { onStats: onDemStats });
-        demViewer.setActive(false);
-      } catch (err2) {
-        console.error('[lidar] DEM viewer failed to start:', err2);
-        demViewer = {
-          setActive: function () {}, resize: function () {}, setStats: function () {},
-          applyMessage: function () { return false; }, reset: function () {},
-          getRange: function () { return null; }
-        };
-        var demText = $('dem-overlay-text');
-        if (demText) demText.textContent = 'DEM 3D view unavailable (WebGL): ' + String(err2);
-      }
+      var demText = $('dem-overlay-text');
+      if (demText) demText.textContent = 'DEM 3D view unavailable (WebGL): ' + String(err2);
     }
 
     bindViewControls();
@@ -768,6 +823,9 @@
     if (!LIVE_ONLY) {
       connectMapWs();
       connectDemWs();
+    } else {
+      pollLiveDsm();
+      setInterval(pollLiveDsm, 1500);
     }
     pollStatus();
     state.statusTimer = setInterval(pollStatus, 1000);

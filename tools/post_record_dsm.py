@@ -41,7 +41,7 @@ Pipeline (NumPy only; no PDAL, no SMRF, no ground classification):
            the median GPS fix.
          - calibrated default heading: when --deg is omitted or 0 and the
            GPS/SLAM trajectory fit cannot recover the heading (static map),
-           use CALIBRATED_DEFAULT_HEADING_DEG (90 deg) instead of assuming the
+           use CALIBRATED_DEFAULT_HEADING_DEG (270 deg) instead of assuming the
            SLAM +Y axis is north.  This matches the field procedure of pointing
            the same physical reference face of the LiDAR to true north.
            Moving sessions still use the GPS/SLAM trajectory fit.
@@ -84,13 +84,13 @@ SCHEMA = "post_record_geodsm/1"
 # Operator calibration for the standard field setup: a fixed reference face of
 # the LiDAR is pointed at true north at session start.  In the SLAM map frame
 # +Y is the tool's "LiDAR forward" axis; for that reference face +Y points
-# 90 deg clockwise from north when the reference face points north.  Hence no
-# --deg (or --deg=0) means heading 90 deg for stationary sessions, not literal
-# SLAM +Y = north.  Validated on session 2026-12-21/12-07-09: default H=0
-# showed true north to the west; H=90 (+90 deg) produces the operator-confirmed
-# orientation (equivalent to their 270 deg counter-clockwise post-rotation of
-# the default raster).
-CALIBRATED_DEFAULT_HEADING_DEG = 90.0
+# 270 deg clockwise from north (west) when the reference face points north.
+# Hence no --deg (or --deg=0) means heading 270 deg for stationary sessions,
+# not literal SLAM +Y = north.  Corrected on session 2026-12-22/13-14-37:
+# heading 90 put true north at the south (180 deg rotated in QGIS); heading
+# 270 rotates that raster by 180 deg so north is north.  The previous 90 deg
+# value was wrong by 180 deg.
+CALIBRATED_DEFAULT_HEADING_DEG = 270.0
 
 # 21-bit signed-safe axis packing, same layout as webapp/dem_service.py.
 _AXIS_BITS = 21

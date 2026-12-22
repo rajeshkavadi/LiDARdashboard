@@ -56,12 +56,22 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "webapp"))
 import post_record_dsm as post  # noqa: E402
 import dem_service  # noqa: E402
+import protocol  # noqa: E402  (webapp/protocol.py, shared LVD1 layout)
 
 STATE_SCHEMA = "incremental_dsm_state/1"
 STATE_DIRNAME = ".dsm_incremental"
 STATE_FILENAME = "state.npz"
 STATUS_FILENAME = "worker_status.json"
 FINALIZE_FILENAME = "FINALIZE"
+
+# Live preview snapshot consumed by the web UI (webapp/app.py /api/dsm/live).
+LIVE_FILENAME = "dsm_live.bin"
+LIVE_META_FILENAME = "dsm_live.json"
+LIVE_SCHEMA = "incremental_dsm_live/1"
+# Preview raster budget.  Beyond this the preview gets coarser (never the
+# final GeoTIFF, which is always written at --resolution).
+LIVE_MAX_CELLS = 4000000
+LIVE_NODATA = -9999.0
 
 KEY_DTYPE = np.dtype([("coarse", "<i8"), ("cell", "<i8"), ("vox", "<i8")])
 
@@ -322,6 +332,233 @@ def merge_state(old_keys, old_tops, old_counts, new_keys, new_tops,
     return cat_keys[order], cat_tops[order], cat_counts[order]
 
 
+# ---------------------------------------------------------------------------
+# Live preview snapshot (cheap, approximate, best-effort)
+# ---------------------------------------------------------------------------
+#
+# The web UI polls <state_dir>/dsm_live.bin while a recording is running.  It
+# is an LVD1 DEM_FULL message (the same bytes webapp/dem_service.py sends), so
+# the browser reuses the existing DemViewer with no new protocol.
+#
+# The preview is derived from the already-merged incremental state:
+#   - per DSM cell, the last available of the per-voxel-group top ranks
+#     (the same rank-3 idea as the final merge, without re-reading points);
+#   - a growing trajectory corridor (from the chunks' odometry files) so far
+#     returns that the final product rejects are not shown;
+#   - a regular 0.5 m raster, coarsened automatically if the extent would
+#     exceed LIVE_MAX_CELLS.
+# It is deliberately an approximation: the exact corridor + global voxel
+# neighbourhood filter + rank merge only run at finalization.
+
+
+def _preview_cell_xyz(keys, tops, rank, row_mask=None):
+    """Approximate per-cell (ix, iy, z) from incremental triples.
+
+    ``tops`` are descending per-voxel-group top ranks.  For each cell, the
+    maximum of each rank column across its groups approximates the cell's
+    rank-3 value; the best available column is used when a cell is sparse.
+    ``row_mask`` (optional, per triple) drops triples outside the corridor; a
+    cell is kept when any of its groups is inside.
+    """
+    n = len(keys)
+    if n == 0:
+        return (np.zeros(0, dtype=np.int64),
+                np.zeros(0, dtype=np.int64),
+                np.zeros(0, dtype=np.float32))
+    cell = keys["cell"]
+    order = np.argsort(cell, kind="mergesort")
+    cs = cell[order]
+    starts = np.flatnonzero(np.r_[True, cs[1:] != cs[:-1]])
+    merged = np.empty((len(starts), rank), dtype=np.float32)
+    for j in range(rank):
+        col = tops[order, j]
+        col = np.where(np.isfinite(col), col, -np.inf)
+        merged[:, j] = np.maximum.reduceat(col, starts)
+    ranks = np.arange(rank, dtype=np.int64)
+    last = np.where(np.isfinite(merged), ranks[None, :], -1).max(axis=1)
+    z = np.full(len(starts), np.nan, dtype=np.float32)
+    has = last >= 0
+    z[has] = merged[np.arange(len(starts))[has], last[has]]
+    keep = np.isfinite(z)
+    if row_mask is not None:
+        inside = np.logical_or.reduceat(
+            np.asarray(row_mask, dtype=bool)[order], starts)
+        keep &= inside
+    cell_u = cs[starts]
+    ix = (cell_u >> (post._AXIS_BITS * 2)) - post._BIAS
+    iy = ((cell_u >> post._AXIS_BITS) & post._AXIS_MASK) - post._BIAS
+    keep &= np.isfinite(ix) & np.isfinite(iy)
+    return ix[keep], iy[keep], z[keep]
+
+
+def _corridor_row_mask(keys, corridor):
+    """Per-triple mask for the current trajectory corridor (or None = keep)."""
+    if corridor is None or len(keys) == 0 or not corridor.enabled:
+        return None
+    uniq = np.unique(keys["coarse"])
+    gx = ((uniq >> 21) - _COARSE_BIAS).tolist()
+    gy = ((uniq & _COARSE_MASK) - _COARSE_BIAS).tolist()
+    cells = corridor._cells
+    inside = np.fromiter(((a, b) in cells for a, b in zip(gx, gy)),
+                         dtype=bool, count=len(uniq))
+    return inside[np.searchsorted(uniq, keys["coarse"])]
+
+
+def _live_corridor(session, args):
+    """Build the corridor from the already-written odometry CSVs."""
+    if args.corridor_radius <= 0.0:
+        return None
+    try:
+        _t, traj_xyz, _files = post.load_trajectory(session)
+    except Exception:
+        return None
+    if not len(traj_xyz):
+        return None
+    corridor = dem_service.TrajectoryCorridor(
+        radius=args.corridor_radius, cell=args.corridor_cell)
+    corridor.add(traj_xyz[:, :2])
+    return corridor
+
+
+def _rasterize_preview(ix, iy, z, resolution, max_cells=LIVE_MAX_CELLS):
+    """Rasterise preview cells into a regular grid, coarsening if needed."""
+    if len(ix) == 0:
+        return None
+    ix = np.asarray(ix, dtype=np.int64)
+    iy = np.asarray(iy, dtype=np.int64)
+    res = float(resolution)
+    ix0 = int(ix.min())
+    iy0 = int(iy.min())
+    w = int(ix.max()) - ix0 + 1
+    h = int(iy.max()) - iy0 + 1
+    if w * h > max_cells:
+        factor = int(math.ceil(math.sqrt((w * h) / float(max_cells))))
+        factor = max(factor, 2)
+        ix = np.floor_divide(ix, factor)
+        iy = np.floor_divide(iy, factor)
+        res *= factor
+        ix0 = int(ix.min())
+        iy0 = int(iy.min())
+        w = int(ix.max()) - ix0 + 1
+        h = int(iy.max()) - iy0 + 1
+    heights = np.full((h, w), -np.inf, dtype=np.float32)
+    np.maximum.at(heights, (iy - iy0, ix - ix0), z.astype(np.float32))
+    heights[~np.isfinite(heights)] = np.nan
+    return {
+        "origin_x": float(ix0) * res,
+        "origin_y": float(iy0) * res,
+        "resolution": float(res),
+        "width": int(w),
+        "height": int(h),
+        "heights": heights,
+    }
+
+
+def _live_paths(args, state_dir):
+    out = getattr(args, "live_out", None)
+    if out:
+        path = os.path.abspath(os.path.expanduser(out))
+    else:
+        path = os.path.join(state_dir, LIVE_FILENAME)
+    meta_path = os.path.splitext(path)[0] + ".json"
+    return path, meta_path
+
+
+def _atomic_write_bytes(path, data):
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        _fsync_dir(os.path.dirname(path) or ".")
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+
+
+def write_live_snapshot(session, args, state, meta, state_dir, live=None,
+                        cells=None, reason="chunk"):
+    """Publish the current DSM preview for the dashboard (best effort).
+
+    Never raises: a preview failure must not disturb the recording or the
+    final DSM.  ``cells`` lets finalization publish the exact final surface.
+    """
+    live = live if live is not None else {}
+    now = time.time()
+    interval = float(live.get("interval", 0.0))
+    if reason == "chunk" and interval > 0.0 and \
+            now - float(live.get("last", 0.0)) < interval:
+        return False
+    live["last"] = now
+    try:
+        if cells is not None:
+            ix, iy, z = cells
+        else:
+            keys, tops, _counts = state
+            corridor = _live_corridor(session, args)
+            row_mask = _corridor_row_mask(keys, corridor)
+            ix, iy, z = _preview_cell_xyz(keys, tops, args.cell_rank,
+                                          row_mask=row_mask)
+        grid = _rasterize_preview(ix, iy, z, args.resolution)
+        if grid is None or grid["width"] * grid["height"] <= 0:
+            return False
+        height_bytes = grid["heights"].astype(np.float32).tobytes()
+        payload = protocol.dem_patch(
+            grid["origin_x"], grid["origin_y"], grid["resolution"],
+            grid["width"], grid["height"], 0, 0,
+            grid["width"], grid["height"], LIVE_NODATA, height_bytes,
+            full=True)
+        path, meta_path = _live_paths(args, state_dir)
+        _atomic_write_bytes(path, payload)
+        finite = grid["heights"][np.isfinite(grid["heights"])]
+        info = {
+            "schema": LIVE_SCHEMA,
+            "session_dir": session,
+            "updated_utc": _iso_utc(),
+            "reason": reason,
+            "rev": int(live.get("rev", 0)) + 1,
+            "chunks_processed": len(meta.get("processed", {})),
+            "total_points": int(meta.get("total_points", 0)),
+            "cells": int(len(z)),
+            "raster_pixels": int(grid["width"] * grid["height"]),
+            "bytes": int(len(payload)),
+            "grid": {
+                "origin_x": grid["origin_x"],
+                "origin_y": grid["origin_y"],
+                "resolution": grid["resolution"],
+                "width": grid["width"],
+                "height": grid["height"],
+            },
+            "elevation": {
+                "min": float(finite.min()) if finite.size else None,
+                "max": float(finite.max()) if finite.size else None,
+                "median": float(np.median(finite)) if finite.size else None,
+            },
+            "approximate": True,
+            "note": ("Live preview from the incremental state; the final "
+                     "GeoTIFF applies the exact corridor, voxel filter and "
+                     "rank merge."),
+        }
+        live["rev"] = info["rev"]
+        _atomic_write_json(meta_path, info)
+        if live.get("log_next", True):
+            wlog("live preview: %d cells in %dx%d @ %.2f m -> %d bytes (%s)"
+                 % (info["cells"], grid["width"], grid["height"],
+                    grid["resolution"], info["bytes"], path))
+            live["log_next"] = False
+        return True
+    except Exception as exc:
+        if not live.get("failed"):
+            live["failed"] = True
+            wlog("WARNING: live DSM preview unavailable: %s" % exc)
+        return False
+
+
 def list_complete_chunks(session):
     """Return [(chunk_id, info)] for index.csv rows with status=complete."""
     index_path = os.path.join(session, "index.csv")
@@ -366,7 +603,7 @@ def _write_status(state_dir, status):
 
 
 def _process_pending(session, args, state_dir, state, meta, status,
-                     finalizing=False):
+                     finalizing=False, live=None):
     """Process every currently complete chunk not yet recorded in state.
 
     Only chunks with a flushed index.csv row whose status is ``complete`` and
@@ -438,9 +675,13 @@ def _process_pending(session, args, state_dir, state, meta, status,
                 int(meta["total_points"]),
                 status.get("state_bytes", 0) / 1048576.0,
                 t_read, t_merge, t_save))
+        if getattr(args, "live_snapshot", True):
+            write_live_snapshot(session, args, (keys, tops, counts), meta,
+                                state_dir, live=live, reason="chunk")
     return (keys, tops, counts)
 
-def _finalize_outputs(session, args, state, meta, state_dir, status):
+def _finalize_outputs(session, args, state, meta, state_dir, status,
+                      live=None):
     """Final global corridor/voxel/cell merge + georeference + outputs."""
     keys, tops, counts = state
     t_start = time.time()
@@ -538,6 +779,11 @@ def _finalize_outputs(session, args, state, meta, state_dir, status):
         "cell_iy": iy,
         "cell_z": cell_z,
     }
+    if getattr(args, "live_snapshot", True):
+        # Publish the exact final surface (same cells as the GeoTIFF) so the
+        # dashboard stops on the finished product instead of the preview.
+        write_live_snapshot(session, args, state, meta, state_dir, live=live,
+                            cells=(ix, iy, cell_z), reason="final")
     return _write_outputs(session, args, surface, meta, state_dir, status,
                           t_start)
 
@@ -800,6 +1046,18 @@ def parse_args(argv=None):
     parser.add_argument("--out-prefix", default="dsm_geo",
                         help="output basename in the session folder "
                              "(default dsm_geo)")
+    parser.add_argument("--live-out", default=None,
+                        help="write the live preview snapshot here "
+                             "(default <state-dir>/%s; the JSON sidecar "
+                             "uses the same basename)" % LIVE_FILENAME)
+    parser.add_argument("--no-live-snapshot", dest="live_snapshot",
+                        action="store_false",
+                        help="do not write the dashboard live preview "
+                             "snapshot")
+    parser.add_argument("--live-snapshot-seconds", type=float, default=2.0,
+                        help="minimum seconds between preview writes during "
+                             "recording (default 2.0; final always writes)")
+    parser.set_defaults(live_snapshot=True)
     parser.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.resolution <= 0:
@@ -820,6 +1078,10 @@ def parse_args(argv=None):
         parser.error("--poll-seconds must be > 0")
     if not args.out_prefix or "/" in args.out_prefix:
         parser.error("--out-prefix must be a plain file basename")
+    if args.live_out is not None and not args.live_out.strip():
+        parser.error("--live-out must not be empty")
+    if args.live_snapshot_seconds < 0:
+        parser.error("--live-snapshot-seconds must be >= 0")
     return args
 
 
@@ -914,6 +1176,18 @@ def run(args):
                       len(meta.get("processed", {})), len(keys),
                       status["mode"]))
     state = (keys, tops, counts)
+    live = {
+        "last": 0.0,
+        "rev": 0,
+        "interval": float(getattr(args, "live_snapshot_seconds", 0.0) or 0.0),
+        "log_next": True,
+        "failed": False,
+    }
+    if getattr(args, "live_snapshot", True) and len(meta.get("processed", {})):
+        # A restarted worker (or --finalize from saved state) publishes the
+        # surface it already has before touching any new chunk.
+        write_live_snapshot(session, args, state, meta, state_dir, live=live,
+                            reason="resume")
 
     # Main watch/processing loop.
     last_wait_log = 0.0
@@ -925,12 +1199,13 @@ def run(args):
                 while True:
                     before = len(meta["processed"])
                     state = _process_pending(session, args, state_dir, state,
-                                             meta, status, finalizing=True)
+                                             meta, status, finalizing=True,
+                                             live=live)
                     if len(meta["processed"]) == before:
                         break
                 break
             state = _process_pending(session, args, state_dir, state, meta,
-                                     status, finalizing=False)
+                                     status, finalizing=False, live=live)
             keys, tops, counts = state
             if args.once:
                 status["phase"] = "once_done"
@@ -971,7 +1246,7 @@ def run(args):
         t_fin = time.time()
         save_state(state_dir, keys, tops, counts, meta)
         ok = _finalize_outputs(session, args, state, meta, state_dir,
-                               status)
+                               status, live=live)
         t_fin = time.time() - t_fin
         timing = status.setdefault("timing", {})
         timing["finalize_s"] = t_fin

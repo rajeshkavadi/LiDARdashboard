@@ -54,10 +54,46 @@ ingest = None
 map_ingest = None
 tunnel = None
 LIVE_ONLY = False
+# Live DSM preview written by tools/incremental_dsm.py during a recording.
+# It is an LVD1 DEM_FULL snapshot, so the browser reuses the existing
+# DemViewer; there is no DemService in recording mode.
+LIVE_DSM_PATH = None
+_live_dsm_meta_cache = {"key": None, "data": None}
 
 
 def _local_request():
     return request.remote_addr in ("127.0.0.1", "::1", None)
+
+
+def _live_dsm_meta_path():
+    if not LIVE_DSM_PATH:
+        return None
+    return os.path.splitext(LIVE_DSM_PATH)[0] + ".json"
+
+
+def _live_dsm_status():
+    """Small JSON sidecar from the incremental worker (cached by mtime)."""
+    path = _live_dsm_meta_path()
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {"available": False}
+    key = (st.st_mtime_ns, st.st_size)
+    if _live_dsm_meta_cache["key"] == key:
+        data = _live_dsm_meta_cache["data"]
+    else:
+        try:
+            with open(path, "r") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return {"available": False}
+        data = dict(data)
+        data["available"] = True
+        _live_dsm_meta_cache["key"] = key
+        _live_dsm_meta_cache["data"] = data
+    return data
 
 
 def compute_lag(lidar_stamp, odom_stamp, warn_s=LAG_WARN_S,
@@ -108,7 +144,37 @@ def no_store_api(response):
 
 @app.route("/")
 def index():
-    return render_template("index.html", live_only=LIVE_ONLY)
+    return render_template("index.html", live_only=LIVE_ONLY,
+                           live_dsm=bool(LIVE_DSM_PATH))
+
+
+@app.route("/api/dsm/live")
+def api_dsm_live():
+    """Latest live DSM preview snapshot (LVD1 DEM_FULL bytes).
+
+    Recording mode has no DemService; tools/incremental_dsm.py publishes this
+    file after each closed chunk.  ETag/If-None-Match keeps the 1 Hz browser
+    poll to a 304 when nothing changed.
+    """
+    path = LIVE_DSM_PATH
+    if not path:
+        return Response("live DSM preview not configured\n", status=404,
+                        mimetype="text/plain")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return Response(status=404)
+    etag = '"%d-%d"' % (int(st.st_mtime_ns), st.st_size)
+    if request.headers.get("If-None-Match") == etag:
+        return Response(status=304)
+    try:
+        with open(path, "rb") as handle:
+            payload = handle.read()
+    except OSError:
+        return Response(status=404)
+    response = Response(payload, mimetype="application/octet-stream")
+    response.headers["ETag"] = etag
+    return response
 
 
 @app.route("/api/status")
@@ -136,6 +202,7 @@ def api_status():
         "meta": map_stats["slam_meta"],
     }
     data["dem"] = dem_hub.stats()
+    data["dem_live"] = _live_dsm_status()
     data["tunnel"] = tunnel.status() if tunnel is not None else data.get("tunnel")
     return jsonify(data)
 
@@ -403,7 +470,7 @@ def print_banner(port, host, tunnel_manager):
 
 
 def main():
-    global ingest, map_ingest, tunnel, LIVE_ONLY
+    global ingest, map_ingest, tunnel, LIVE_ONLY, LIVE_DSM_PATH
     parser = argparse.ArgumentParser(description="LiDAR web dashboard")
     parser.add_argument("--host", default=os.environ.get("LIDAR_WEB_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("LIDAR_WEB_PORT", "5000")))
@@ -415,9 +482,15 @@ def main():
     parser.add_argument("--no-tunnel", action="store_true",
                         help="do not start Cloudflare Quick Tunnel")
     parser.add_argument("--live-only", action="store_true",
-                        help="serve only the live point-cloud view; no global map or DSM")
+                        help="serve only the live point-cloud view; no global map")
+    parser.add_argument("--live-dsm", default=os.environ.get("LIDAR_LIVE_DSM") or None,
+                        help="live DSM preview snapshot written by "
+                             "tools/incremental_dsm.py (recording mode); "
+                             "served at /api/dsm/live")
     args = parser.parse_args()
     LIVE_ONLY = bool(args.live_only)
+    LIVE_DSM_PATH = (os.path.abspath(os.path.expanduser(args.live_dsm))
+                     if args.live_dsm else None)
 
     ingest = FrameIngestServer(hub, args.ingest_host, args.ingest_port)
     ingest.start()
@@ -440,7 +513,9 @@ def main():
     print("[lidar-web] live ingest: tcp://%s:%d (ROS bridge)" %
           (args.ingest_host, args.ingest_port))
     if LIVE_ONLY:
-        print("[lidar-web] mode:       live view only (global map and DSM disabled)")
+        print("[lidar-web] mode:       live view only (global map disabled)")
+        print("[lidar-web] live DSM:   %s" %
+              (LIVE_DSM_PATH if LIVE_DSM_PATH else "disabled (no --live-dsm)"))
         print("[lidar-web] websocket:  /ws/points")
     else:
         print("[lidar-web] map ingest:  tcp://%s:%d (SLAM exporter, loopback only)" %

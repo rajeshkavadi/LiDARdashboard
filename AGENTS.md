@@ -4969,6 +4969,69 @@ throughput ceiling.
   are uncommitted in the working tree (`tools/incremental_dsm.py` new,
   `scripts/start_record.sh` modified).
 
+---
+
+# 2026-12-21 (later) — calibrated default heading for stationary sessions
+
+## Goal
+
+The operator's standard setup: a fixed physical reference face of the Mid-360
+is pointed at true north before a stationary recording.  No `--deg` (or
+`--deg=0`) must now produce the correct orientation directly, without the
+manual 270 deg counter-clockwise post-rotation that was previously needed.
+
+## Calibration derivation (measured on session `2026-12-21/12-07-09`)
+
+- Original automatic output (`anchor_only`, rotation 0, assumed SLAM +X = east /
+  +Y = north; SLAM motion 1.73 m < 3 m) showed true north to the west.
+- The operator's corrected raster was produced with `--deg=90`
+  (`mode=manual_heading`, `heading_deg_from_north=90.0`,
+  `rotation_deg=-90.0`), equivalent to their 270 deg counter-clockwise
+  post-rotation of the original default raster.
+- A weak 2-D trajectory fit on the same session data gave heading 92.2 deg
+  (RMS 1.78 m, 511 matched fixes, SLAM motion 1.73 m), consistent with 90 deg.
+- Tool convention: SLAM map +Y is the tool's "LiDAR forward" axis and map +X
+  is 90 deg clockwise from forward; heading is compass clockwise from north.
+
+## Implementation (local `~/rviz_web_app`, uncommitted)
+
+- `tools/post_record_dsm.py`
+  - `CALIBRATED_DEFAULT_HEADING_DEG = 90.0`.
+  - When the GPS/SLAM trajectory fit cannot recover the heading (stationary /
+    `anchor_only` case), omitted `--deg` or `--deg=0` now applies heading 90 deg
+    (`mode=calibrated_default_heading`, `quality="calibrated default"`,
+    `heading_source="calibrated default (no --deg)"` or
+    `"calibrated default (--deg=0)"`).
+  - Moving sessions still use `trajectory_fit` when the fit succeeds.
+  - Explicit nonzero `--deg` remains literal manual heading and still overrides
+    the fit.
+  - Preview headline shows `GEOREF: DEFAULT HEADING (CALIBRATED) | LIDAR FWD
+    90.00 DEG CW FROM N`; JSON `parameters.calibrated_default_heading_deg`.
+  - Docstring/`--help` updated.
+- `tools/incremental_dsm.py`: JSON parameters record
+  `calibrated_default_heading_deg`; help delegates to the same semantics.
+- `scripts/start_record.sh`: `--deg` help documents the calibrated default;
+  forwarding to incremental/batch paths unchanged.
+
+## Verification so far (local only)
+
+- `python3 -m py_compile tools/post_record_dsm.py tools/incremental_dsm.py`,
+  `bash -n scripts/start_record.sh` clean.
+- Synthetic georeference tests: stationary `deg=None` and `deg=0` both give
+  `mode=calibrated_default_heading`, heading 90, rotation -90; `deg=270` stays
+  `mode=manual_heading`; moving synthetic trajectory uses `trajectory_fit`.
+- Local md5 after edits: `post_record_dsm.py
+  e94e41f0a57f1801ca82aa7f6da61bfc`, `incremental_dsm.py
+  421ebd2da208e94d24b689d48c33194a`, `start_record.sh
+  8c67c50103c00a039a6ea077735e99fb`.
+
+## Pending (Nano unreachable when this was written)
+
+- Sync the three files to the Nano repo and run the real-session check on
+  `2026-12-21/12-07-09` with a temporary `--out-prefix`: no `--deg` and
+  `--deg=0` outputs should match the existing `--deg=90` `dsm_geo.tif` md5 /
+  pixel map; then remove temp outputs and update the Nano `AGENTS.md`.
+
 ## Validation completed on Nano (2026-12-22)
 
 Synced `tools/post_record_dsm.py` (`e94e41f0a57f1801ca82aa7f6da61bfc`),
@@ -4991,3 +5054,155 @@ afterwards; existing `dsm_geo.*` untouched):
   **byte-identical** GeoTIFF (same md5);
 - `parameters.calibrated_default_heading_deg = 90.0` present in both batch and
   incremental JSON.
+
+---
+
+# 2026-12-22 — Nano script/tool backups and live DSM preview in the recording web UI
+
+## Goal
+
+Preserve the current working scripts/tools on the Nano, and make the DSM visible
+in the web UI *while* a standalone recording is still running (`--live`), since
+`tools/incremental_dsm.py` already summarises each closed chunk during the
+recording.  Recording pipeline, final GeoTIFF/JSON/PNG outputs and batch
+fallback are unchanged.  Nothing committed or pushed.
+
+## Nano backups
+
+On the Nano (`192.168.1.105`, repo `~/sayooj/LiDARdashboard`), timestamped
+copies taken before the live-DSM changes:
+
+- `scripts_backup/2026-12-22_12-17-05/` (21 files, ~472 KB)
+- `tools_backup/2026-12-22_12-17-05/` (15 files, ~268 KB)
+
+Each has an `MD5SUMS` file; `__pycache__`/`*.pyc` were excluded.  The extra
+Nano-only `scripts/start_record_backup_gps_live_dsm.sh` was left untouched.
+
+## Live DSM preview (approximate, cheap)
+
+The browser reuses the existing `DemViewer`; there is no new WebSocket/protocol.
+
+- `tools/incremental_dsm.py`
+  - After each closed chunk (**and** once with the exact final surface during
+    finalization) writes `LIVE_FILENAME = dsm_live.bin` + `dsm_live.json`
+    atomically into `<session>/.dsm_incremental/` (or a `--live-out` path;
+    `.json` is derived from the basename).
+  - `dsm_live.bin` is an **LVD1 `DEM_FULL`** message (see
+    `webapp/protocol.py`) rasterised at `--resolution` (0.5 m) from an
+    approximation of the state: per DSM cell the best available of the
+    per-voxel-group top-rank columns (last finite rank, max per rank across
+    the cell's groups), masked by a growing trajectory corridor rebuilt from
+    the already-written odometry CSVs (`_live_corridor`, `_live_paths`).
+    Nodata is `-9999.0`.  If the preview raster would exceed
+    `LIVE_MAX_CELLS = 4_000_000`, it is coarsened (never the final GeoTIFF).
+  - `dsm_live.json` (`incremental_dsm_live/1`): `rev`, `chunks_processed`,
+    `total_points`, `cells`, raster pixels/bytes, `grid` (origin, resolution,
+    width, height), `elevation` min/max/median, `approximate: true`.
+  - New CLI flags: `--live-out PATH`, `--no-live-snapshot`,
+    `--live-snapshot-seconds` (default **2.0**, throttles chunk-triggered
+    writes; finalization always writes the exact surface).  Preview failures
+    never disturb the recording/final DSM (best effort, logged once).
+  - Writes are atomic (`tmp` + fsync + `os.replace` + dir fsync), so the web UI
+    never sees a partial LVD1 message.
+
+- `webapp/app.py`
+  - New `--live-dsm PATH` / `LIDAR_LIVE_DSM` (recording mode); serves
+    `GET /api/dsm/live` with ETag (`"mtime_ns-size"`) and `304` on
+    `If-None-Match`; `404` when not configured or the file does not exist yet.
+  - `/api/status` adds `dem_live` from the sidecar JSON, cached by
+    `(st_mtime_ns, st_size)` (`_live_dsm_status`) so status stays O(1)-cheap;
+    `available: true` is added when the JSON parses.
+  - Banner documents the configured preview path.
+
+- Front end (`webapp/templates/index.html`, `static/css/style.css`,
+  `static/js/app.js`)
+  - The DSM tab/card is no longer hidden in `body.live-only`; only the export
+    actions (`.dem-actions`) are hidden.  Endpoints text mentions
+    `/api/dsm/live`.
+  - `app.js` creates `DemViewer` in both modes; in `LIVE_ONLY` it polls
+    `/api/dsm/live` every 1.5 s (`pollLiveDsm`, skipped when hidden/inflight,
+    sends `If-None-Match`, applies the binary via `applyMessage`), and refreshes
+    immediately when the DSM tab is opened.
+  - The DSM card/HUD in live-only mode is driven by `dem_live`:
+    status `recording` (or `waiting`), resolution, `cells` as DSM cells,
+    `chunks_processed` as "Chunks built", elevation min/max, coordinates
+    `LIVE PREVIEW`; waiting text says the live DSM is rebuilt after each chunk
+    (default 60 s).  `RECORDING` is treated as an "on" badge state.
+
+- `scripts/start_record.sh`
+  - `start_web_ui()` appends `--live-dsm "$SESSION/.dsm_incremental/dsm_live.bin"`
+    when `POST_DSM=1`, not replay and GPS not disabled (`--no-gps`/`NO_GPS=1`);
+    logs that the preview feeds the DSM tab and is rebuilt per chunk.  Header
+    comment updated (DSM tab exists in live-only mode; no DemService/export).
+  - Worker startup log mentions the live preview path/behaviour.
+
+## Tests / verification (laptop)
+
+- New `tests/test_incremental_live.py` (10 tests).  Full run:
+  `python3 -m unittest tests.test_dsm tests.test_slam_voxel tests.test_eval_dsm
+  tests.test_record_report tests.test_record_session tests.test_incremental_live`
+  → **113 OK**.
+- `python3 -m py_compile webapp/app.py tools/incremental_dsm.py
+  tools/post_record_dsm.py tests/test_incremental_live.py`;
+  `node --check webapp/static/js/app.js webapp/static/js/dem_view.js`;
+  `bash -n scripts/start_record.sh` — clean.
+- Integration (laptop, synthetic 3-chunk session `/tmp/opencode/live_dsm_session`):
+  `incremental_dsm.py --once` produced `dsm_live.bin`/`.json`; Flask on port
+  5098 with `--live-only --no-tunnel --live-dsm ...` reported
+  `dem_live.available=true` (240 cells, 12x20 grid), `/api/dsm/live` returned
+  valid LVD1 `DEM_FULL` (1,016 bytes) and `304` on matching ETag, and the HTML
+  included the live-only/`dem-actions` markers.
+
+## Pending / caveats
+
+- Real sensor + browser visual check of the live DSM tab was **not** run (test
+  Flask stopped after the synthetic integration check).
+- The preview is intentionally approximate (corridor from chunks so far,
+  top-rank grouping approximation, no global voxel-neighbourhood filter until
+  finalization); the exact result is still the final GeoTIFF/JSON/PNGs.
+- Files synced to the Nano (`tools/incremental_dsm.py`,
+  `tests/test_incremental_live.py`, `webapp/app.py`,
+  `webapp/templates/index.html`, `webapp/static/css/style.css`,
+  `webapp/static/js/app.js`, `scripts/start_record.sh`, `AGENTS.md`) and
+  validated there (`py_compile`, `node --check`, `bash -n`, unit tests).
+- Changes are uncommitted in the laptop working tree.
+
+---
+
+# 2026-12-22 (later) — calibrated default heading corrected to 270 deg (`--deg=0` north-up)
+
+## Problem
+
+On the 2026-12-22 recording (`2026-12-22/13-14-37`, stationary) the generated
+DSM loaded in QGIS rotated by 180 deg: true north appeared at the south.
+`--deg=0` (and no `--deg`) used the calibrated default heading `90 deg`
+(`CALIBRATED_DEFAULT_HEADING_DEG = 90.0`), which was 180 deg wrong for the
+standard field setup.  SLAM motion was only 1.53 m, so the GPS/SLAM
+trajectory fit was not used and the default heading applied.
+
+## Fix
+
+- `tools/post_record_dsm.py`: `CALIBRATED_DEFAULT_HEADING_DEG = 270.0`
+  (was `90.0`).  With the existing convention (SLAM map +Y = LiDAR forward,
+  heading clockwise from north) heading 270 = rotation +90, which is the
+  previous raster rotated by 180 deg.  Header comment and docstring updated.
+- `scripts/start_record.sh`: `--deg` help now says calibrated default 270 deg.
+- `tools/incremental_dsm.py` unchanged: it reads
+  `post.CALIBRATED_DEFAULT_HEADING_DEG` and its `--help` prints the constant.
+- Stationary sessions: no `--deg` or `--deg=0` now use heading 270 deg
+  (`mode=calibrated_default_heading`, `rotation_deg=90.0`,
+  `slam_map_plus_x_heading_deg_from_north=0.0`).
+- Moving sessions still use `trajectory_fit`; explicit nonzero `--deg` is
+  still a literal manual heading.
+- `--deg=0` semantics are unchanged (use the calibrated default, now 270 deg).
+
+## Verification (Nano, session 2026-12-22/13-14-37)
+
+- `python3 -m py_compile` and `bash -n` clean on the Nano after sync.
+- Regenerated `dsm_geo.*` with `--deg=0`: `mode=calibrated_default_heading`,
+  `heading_deg_from_north=270.0`, `rotation_deg=90.0`,
+  `slam_map_plus_x_heading_deg_from_north=0.0`; preview headline shows
+  `GEOREF: DEFAULT HEADING (CALIBRATED) | LIDAR FWD 270.00 DEG CW FROM N`;
+  top-view preview is the 180 deg rotation of the previous output (same scene,
+  same bounds/size).  `--deg=0` and omitted `--deg` give byte-identical
+  GeoTIFFs.

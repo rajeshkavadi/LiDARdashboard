@@ -95,6 +95,9 @@
 #   --min-free-gb <g>         stop recording below this free space (default 1)
 #   --session-root <dir>      default ~/sayooj/sensor_recording
 #   --no-web                  do not start the web UI / live bridge / tunnel
+#   --no-email                do not email the Cloudflare/local links (also
+#                             RECORD_EMAIL=0); the Cloudflare URL is still
+#                             printed in the terminal when the tunnel is ready
 #   --no-gps                  do not record GPS (gps_raw.nmea / gps.csv).
 #                             GPS is recorded automatically in --live mode and
 #                             skipped in --replay.  It never fails the run.
@@ -154,6 +157,17 @@
 #   LIDAR_WEB_HOST          web bind address (default 0.0.0.0 = local + LAN)
 #   LIDAR_INGEST_PORT       ROS live bridge ingest port (default 8765)
 #   NO_TUNNEL               1 = do not start the Cloudflare Quick Tunnel
+#   RECORD_EMAIL            1 = email the Cloudflare/local/LAN links when the
+#                           tunnel URL is ready (default 1).  Sends only when
+#                           email_credentials has non-empty sender_email and
+#                           sender_password (Gmail App Password) AND recivers/
+#                           has at least one valid address; otherwise skips
+#                           silently and the URL is still printed in the
+#                           terminal/log.
+#   LIDAR_EMAIL_CREDENTIALS credentials file path
+#                           (default <repo>/email_credentials)
+#   LIDAR_EMAIL_RECIPIENTS_DIR
+#                           recipients folder path (default <repo>/recivers)
 #
 # Exit status: 0 when the recorder finalized cleanly (end of --replay, or a
 # clean internal stop), 130 after Ctrl+C (SIGINT), 143 after SIGTERM, 1 on any
@@ -185,6 +199,7 @@ MIN_FREE_GB="${RECORD_MIN_FREE_GB:-1.0}"
 NO_WEB="${RECORD_NO_WEB:-0}"
 NO_GPS="${RECORD_NO_GPS:-0}"
 POST_DSM="${RECORD_POST_DSM:-1}"
+EMAIL_NOTIFY="${RECORD_EMAIL:-1}"
 POST_DEG="${RECORD_DEG:-}"
 WEB_PORT="${LIDAR_WEB_PORT:-5000}"
 WEB_HOST="${LIDAR_WEB_HOST:-0.0.0.0}"
@@ -194,6 +209,9 @@ RECORDER="$HERE/slam_ws/src/lidar_slam_bridge/scripts/record_session.py"
 GPS_RECORDER="$HERE/scripts/record_gps.py"
 POST_DSM_SCRIPT="$HERE/tools/post_record_dsm.py"
 INCREMENTAL_SCRIPT="$HERE/tools/incremental_dsm.py"
+EMAIL_HELPER="$HERE/scripts/send_record_links.py"
+EMAIL_CREDENTIALS="${LIDAR_EMAIL_CREDENTIALS:-$HERE/email_credentials}"
+EMAIL_RECIPIENTS_DIR="${LIDAR_EMAIL_RECIPIENTS_DIR:-$HERE/recivers}"
 LAUNCH_FILE="mid360_record.launch"
 FASTLIO_CONFIG="$HERE/slam_ws/src/lidar_slam_bridge/config/mid360_web.yaml"
 
@@ -234,6 +252,7 @@ while [ $# -gt 0 ]; do
     --session-root) need_value "$@"; SESSION_ROOT="$2"; shift ;;
     --session-root=*) SESSION_ROOT="${1#*=}" ;;
     --no-web) NO_WEB=1 ;;
+    --no-email) EMAIL_NOTIFY=0 ;;
     --no-gps) NO_GPS=1 ;;
     --no-dsm) POST_DSM=0 ;;
     --deg) need_value "$@"; POST_DEG="$2"; shift ;;
@@ -818,6 +837,8 @@ REC_PID=""
 BAG_PID=""
 WEB_PID=""
 WEB_WATCH_PID=""
+WEB_LOCAL_URL=""
+WEB_LAN_URL=""
 BRIDGE_PID=""
 WORKER_PID=""
 WORKER_PY=""
@@ -1344,6 +1365,39 @@ else:
 PY
 }
 
+notify_links_email() {
+  local cf_url="$1" py="${WEB_PY3:-}" rc=0 out line
+  if [ "$EMAIL_NOTIFY" != "1" ]; then
+    log "email: skipped (--no-email / RECORD_EMAIL=0); Cloudflare link above is still valid"
+    return 0
+  fi
+  if [ ! -f "$EMAIL_HELPER" ]; then
+    log "email: skipped (helper not found: $EMAIL_HELPER); Cloudflare link above is still valid"
+    return 0
+  fi
+  if [ -z "$py" ] || ! command -v "$py" >/dev/null 2>&1; then
+    py="$(command -v python3 2>/dev/null || true)"
+  fi
+  if [ -z "$py" ]; then
+    log "email: skipped (python3 not found); Cloudflare link above is still valid"
+    return 0
+  fi
+  out="$("$py" "$EMAIL_HELPER" \
+      --credentials "$EMAIL_CREDENTIALS" \
+      --recipients-dir "$EMAIL_RECIPIENTS_DIR" \
+      --cloudflare-url "$cf_url" \
+      --local-url "${WEB_LOCAL_URL:-}" \
+      --lan-url "${WEB_LAN_URL:-}" \
+      --session "$SESSION" 2>&1)" || rc=$?
+  while IFS= read -r line; do
+    [ -n "$line" ] && log "$line"
+  done <<< "$out"
+  if [ "$rc" -ne 0 ]; then
+    log "WARNING: email notification failed (rc=$rc); Cloudflare link above is still valid; recording continues"
+  fi
+  return 0
+}
+
 watch_tunnel_url() {
   local i info
   for i in $(seq 1 120); do
@@ -1351,6 +1405,7 @@ watch_tunnel_url() {
     case "$info" in
       url=*)
         log "web UI (Cloudflare): ${info#url=}"
+        notify_links_email "${info#url=}"
         return 0
         ;;
       state=unavailable)
@@ -1400,6 +1455,8 @@ start_web_ui() {
     die "the web UI did not start on $WEB_API; see $SESSION/web.log"
   fi
   log "web UI (local): http://127.0.0.1:${WEB_PORT}/"
+  WEB_LOCAL_URL="http://127.0.0.1:${WEB_PORT}/"
+  WEB_LAN_URL=""
   if [ "$WEB_HOST" = "0.0.0.0" ]; then
     local lan_ip
     lan_ip="$("$WEB_PY3" - <<'PY' 2>/dev/null
@@ -1416,7 +1473,8 @@ PY
 )"
     [ -n "$lan_ip" ] || lan_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
     if [ -n "$lan_ip" ]; then
-      log "web UI (same LAN): http://${lan_ip}:${WEB_PORT}/"
+      WEB_LAN_URL="http://${lan_ip}:${WEB_PORT}/"
+      log "web UI (same LAN): ${WEB_LAN_URL}"
     fi
   else
     log "web UI: bound to ${WEB_HOST}:${WEB_PORT} (loopback only)"
@@ -1608,13 +1666,24 @@ else
         NF > 1 {
           q = $c["fix_quality"]; t = $c["gps_utc_time"]
           m = $c["fix_mode"]; n = $c["satellites_used"]
-          prn = $c["sbas_prn"]; sys = $c["sbas_system"]; snr = $c["sbas_snr_dbhz"]
+          prn = $c["sbas_prn"]; sys = $c["sbas_system"]
+          snr = $c["sbas_snr_dbhz"]; used = $c["sbas_used"]
         }
         END {
-          printf "UTC %s, quality %s, %s, sats %s", t, q, (m == "" ? "no fix mode" : m), n;
-          if (prn != "") printf ", SBAS %s PRN %s (%s dB-Hz)", sys, prn, snr;
-          else printf ", SBAS none";
-          printf "\n";
+          if (q == "2") qt = "quality 2 (SBAS/DGPS corrections APPLIED)";
+          else if (q == "1") qt = "quality 1 (GPS only, corrections NOT applied)";
+          else if (q == "0" || q == "") qt = "quality 0 (NO FIX)";
+          else qt = "quality " q;
+          det = "";
+          if (prn != "") {
+            det = (sys == "" ? "SBAS" : sys) " detected PRN " prn;
+            if (snr != "") det = det " (" snr " dB-Hz" (used == "yes" ? ", used" : "") ")";
+            else if (used == "yes") det = det " (used)";
+          }
+          if (q == "2") sb = (det != "" ? "SBAS corrections APPLIED: " det : "SBAS corrections APPLIED (no SBAS satellite reported)");
+          else if (q == "1") sb = (det != "" ? "corrections NOT applied (GPS only): " det : "corrections NOT applied (GPS only; no SBAS satellite detected)");
+          else sb = (det != "" ? "NO FIX; corrections not applied; " det : "NO FIX; no SBAS satellite detected; corrections not applied");
+          printf "UTC %s, %s, %s, sats %s, %s\n", t, qt, (m == "" ? "no fix mode" : m), n, sb;
         }' "$SESSION/gps.csv" 2>/dev/null)"
       _gps_qual="$(awk -F, 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "fix_quality") q = i; next } NF > 1 { last = $q } END { print last }' "$SESSION/gps.csv" 2>/dev/null)"
       case "$_gps_qual" in
@@ -1993,6 +2062,95 @@ health_field() {
     END { if (last != "") print last }' "$SESSION/health.csv" 2>/dev/null
 }
 
+# GPS quality summary from the session gps.csv.
+#   gps_summary START END  -> rows inside that chunk's host-time window
+#   gps_summary            -> latest available row
+gps_summary() {
+  local start="${1:-}" end="${2:-}" py=""
+  [ -f "$SESSION/gps.csv" ] || { printf 'no gps.csv'; return 0; }
+  if type lidar_python3 >/dev/null 2>&1; then
+    py="$(lidar_python3 2>/dev/null || true)"
+  fi
+  if [ -z "$py" ] && command -v python3 >/dev/null 2>&1; then
+    py="$(command -v python3)"
+  fi
+  if [ -z "$py" ]; then printf 'python3 unavailable'; return 0; fi
+  "$py" - "$SESSION/gps.csv" "$start" "$end" <<'PY'
+import csv, sys
+path, start_s, end_s = sys.argv[1], sys.argv[2], sys.argv[3]
+window = bool(start_s)
+try:
+    start = float(start_s) if start_s else None
+except ValueError:
+    start = None
+try:
+    end = float(end_s) if end_s else None
+except ValueError:
+    end = None
+rows = []
+try:
+    with open(path, newline="") as f:
+        for r in csv.DictReader(f):
+            try:
+                t = float(r.get("host_receive_s") or "")
+                q = int(r.get("fix_quality") or 0)
+            except (TypeError, ValueError):
+                continue
+            if start is not None and t < start:
+                continue
+            if end is not None and t > end:
+                continue
+            rows.append((t, q, r))
+except OSError as exc:
+    print("gps.csv unreadable: %s" % exc)
+    sys.exit(0)
+if not rows:
+    print("no GPS fixes in chunk window" if window else "no GPS fixes yet")
+    sys.exit(0)
+if window:
+    # Best quality seen in the chunk window, latest row among equally good.
+    t, q, r = max(rows, key=lambda item: (item[1], item[0]))
+else:
+    # Latest available row for the live progress line.
+    _t, q, r = max(rows, key=lambda item: item[0])
+fixes = sum(1 for _t, _q, _r in rows if _q > 0)
+mode = r.get("fix_mode") or "no fix mode"
+sats = r.get("satellites_used") or "?"
+prn = (r.get("sbas_prn") or "").strip()
+sysname = (r.get("sbas_system") or "").strip()
+snr = (r.get("sbas_snr_dbhz") or "").strip()
+used = (r.get("sbas_used") or "").strip()
+if prn:
+    detected = "%s detected PRN %s" % (sysname or "SBAS", prn)
+    if snr:
+        detected += " (%s dB-Hz%s)" % (snr, ", used" if used == "yes" else "")
+    elif used == "yes":
+        detected += " (used)"
+else:
+    detected = ""
+if q == 2:
+    qual = "quality 2 (SBAS/DGPS corrections APPLIED)" + (
+        ": " + detected if detected else " (no SBAS satellite reported)")
+elif q == 1:
+    qual = "quality 1 (GPS only, corrections NOT applied)" + (
+        "; " + detected if detected else "; no SBAS satellite detected")
+elif q == 0:
+    qual = "quality 0 (NO FIX)" + (
+        "; " + detected + "; corrections not applied" if detected
+        else "; no SBAS satellite detected; corrections not applied")
+elif q in (4, 5):
+    qual = "quality %d (RTK corrections APPLIED)" % q + (
+        "; " + detected if detected else "")
+else:
+    qual = "quality %d" % q + (
+        "; " + detected if detected else "; no SBAS satellite detected")
+if window:
+    print("%d fixes, %s, %s, sats %s" % (fixes, mode, qual, sats))
+else:
+    print("%s, %s, sats %s" % (mode, qual, sats))
+PY
+}
+
 _warn_drops=""
 _warn_lag="0"
 _warn_disk="0"
@@ -2003,7 +2161,9 @@ _warn_buf=""
 _zero_in=0
 _zero_cloud=0
 _zero_imu=0
+_link_down=0
 _last_report=0
+_last_idx_rows=0
 while :; do
   if ! kill -0 "$REC_PID" 2>/dev/null; then
     log "ERROR: the recorder exited unexpectedly"
@@ -2049,10 +2209,10 @@ while :; do
     if [ "${_h_in:-}" = "0" ]; then
       _zero_in=$((_zero_in + 1))
       if [ "$_zero_in" = "3" ]; then
+        _link_down=1
         log "WARNING: no LiDAR frames are arriving (input 0 Hz for ~15 s). Check sensor power, cable and the driver ($SESSION/driver.log)."
       fi
     else
-      if [ "$_zero_in" -ge 3 ]; then log "NOTICE: LiDAR input is back"; fi
       _zero_in=0
     fi
 
@@ -2060,10 +2220,10 @@ while :; do
     if [ "${_h_cl:-}" = "0" ]; then
       _zero_cloud=$((_zero_cloud + 1))
       if [ "$_zero_cloud" = "3" ]; then
+        _link_down=1
         log "WARNING: FAST-LIO2 is not publishing registered scans (0 Hz for ~15 s). See $SESSION/slam.log."
       fi
     else
-      if [ "$_zero_cloud" -ge 3 ]; then log "NOTICE: registered scans are flowing again"; fi
       _zero_cloud=0
     fi
 
@@ -2071,11 +2231,19 @@ while :; do
     if [ "${_h_im:-}" = "0" ]; then
       _zero_imu=$((_zero_imu + 1))
       if [ "$_zero_imu" = "3" ]; then
+        _link_down=1
         log "WARNING: no IMU data is arriving (0 Hz for ~15 s). FAST-LIO2 needs the IMU."
       fi
     else
-      if [ "$_zero_imu" -ge 3 ]; then log "NOTICE: IMU data is flowing again"; fi
       _zero_imu=0
+    fi
+
+    if [ "$_link_down" = "1" ] \
+       && [ -n "${_h_in:-}" ] && [ "$_h_in" != "0" ] \
+       && [ -n "${_h_cl:-}" ] && [ "$_h_cl" != "0" ] \
+       && [ -n "${_h_im:-}" ] && [ "$_h_im" != "0" ]; then
+      _link_down=0
+      log "NOTICE: LiDAR link restored - input ${_h_in} Hz, FAST-LIO2 registered scans ${_h_cl} Hz, IMU ${_h_im} Hz. Everything is up and working; recording continues normally."
     fi
 
     _h_lag="$(health_field fastlio_lag_s)"
@@ -2131,6 +2299,36 @@ while :; do
     unset _h_ov _h_in _h_cl _h_im _h_lag _h_lagv _h_res _h_skip _h_buf _h_temp
   fi
 
+  # Per-chunk confirmation as soon as a chunk appears in index.csv, with the
+  # GPS quality/SBAS PRN for that chunk's time window.
+  if [ -f "$SESSION/index.csv" ]; then
+    _nidx="$(awk 'END{print (NR > 1 ? NR - 1 : 0)}' "$SESSION/index.csv" 2>/dev/null)"
+    if [ "${_nidx:-0}" -gt "$_last_idx_rows" ] 2>/dev/null; then
+      while [ "$_last_idx_rows" -lt "$_nidx" ]; do
+        _row="$(awk -F, -v n="$_last_idx_rows" '
+          NR == 1 { for (i = 1; i <= NF; i++) c[$i] = i; next }
+          (NR - 2) == n {
+            print $c["chunk"] "," $c["host_start_s"] "," $c["host_end_s"] "," \
+                  $c["points"] "," $c["registered_scans"] "," $c["input_scans"] "," \
+                  $c["registered_pct"] "," $c["status"]
+          }' "$SESSION/index.csv" 2>/dev/null)"
+        _last_idx_rows=$((_last_idx_rows + 1))
+        [ -n "$_row" ] || continue
+        IFS=, read -r _cnum _cstart _cend _cpts _creg _cinp _cpct _cstatus <<< "$_row"
+        _pfile="$SESSION/chunk_$(printf '%04d' "$_cnum").pcd"
+        _csize=""
+        [ -f "$_pfile" ] && _csize="$(du -h "$_pfile" 2>/dev/null | awk '{print $1}')"
+        _cline="chunk $(printf '%04d' "$_cnum") complete (${_cstatus:-?}): ${_cpts:-?} pts, ${_creg:-?}/${_cinp:-?} scans (${_cpct:-?}%), ${_csize:-size ?}"
+        if [ -f "$SESSION/gps.csv" ]; then
+          _cline="$_cline | GPS: $(gps_summary "$_cstart" "$_cend")"
+        fi
+        log "$_cline"
+        unset _row _cnum _cstart _cend _cpts _creg _cinp _cpct _cstatus _pfile _csize _cline
+      done
+    fi
+    unset _nidx
+  fi
+
   _now="$(date +%s)"
   if [ $((_now - _last_report)) -ge 30 ]; then
     _last_report="$_now"
@@ -2139,7 +2337,12 @@ while :; do
     _reg="$(health_field registered_scans_total)"
     _inp="$(health_field input_scans_total)"
     _lag="$(health_field fastlio_lag_s)"
-    log "progress: ${_chunks} completed chunk(s), ${_closed} open, $((_free_kb / 1024 / 1024)) GB free, scans ${_reg:-0}/${_inp:-0}, lag ${_lag:-?} s"
+    _gps_now=""
+    if [ -f "$SESSION/gps.csv" ]; then
+      _gps_now=", GPS: $(gps_summary)"
+    fi
+    log "progress: ${_chunks} completed chunk(s), ${_closed} open, $((_free_kb / 1024 / 1024)) GB free, scans ${_reg:-0}/${_inp:-0}, lag ${_lag:-?} s${_gps_now}"
+    unset _gps_now
   fi
   unset _free_kb _now _chunks _closed _reg _inp _lag
   sleep 5

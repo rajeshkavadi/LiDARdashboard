@@ -78,8 +78,19 @@ def _env_int(name, default=0):
 
 
 def _iso_time(epoch):
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(epoch)) + \
-        time.strftime("%z", time.localtime(epoch))
+    # Python 2.7 returns "+0000" from strftime("%z") even when localtime() is
+    # in a non-UTC zone (the Nano is Asia/Kolkata, +0530).  Compute the offset
+    # from the C library globals so health.csv/session.json carry the real
+    # local offset on both Python 2 and 3.
+    lt = time.localtime(epoch)
+    if lt.tm_isdst > 0 and time.daylight:
+        offset = -time.altzone
+    else:
+        offset = -time.timezone
+    sign = "+" if offset >= 0 else "-"
+    offset = abs(int(offset))
+    return time.strftime("%Y-%m-%dT%H:%M:%S", lt) + "%s%02d%02d" % (
+        sign, offset // 3600, (offset % 3600) // 60)
 
 
 def _read_os_release():

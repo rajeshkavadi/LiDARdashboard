@@ -5206,3 +5206,110 @@ trajectory fit was not used and the default heading applied.
   top-view preview is the 180 deg rotation of the previous output (same scene,
   same bounds/size).  `--deg=0` and omitted `--deg` give byte-identical
   GeoTIFFs.
+
+---
+
+# 2026-12-24 — standalone check_health, SBAS clarity, UTC/IST docs, recording link email
+
+## Scope
+
+Changes remain uncommitted in the working tree on laptop and Nano. No sensor
+hardware was changed, no packages installed, no sudo/system configuration
+changed. Nano repo synchronized (recordings untouched).
+
+## `scripts/check_health.sh` (new on laptop, updated on Nano)
+
+- Fully standalone read-only health check: run in any terminal, with or
+  without `start_record.sh` in parallel. Queries live ROS topics, rates and
+  `/livox/*/header/stamp` UTC timestamps directly via `rostopic`; reads gpsd
+  directly (fix quality, SBAS system/PRN/SNR, corrections applied or not);
+  inspects active/newest session `gps.csv`/`gps_raw.nmea`/`health.csv`/
+  `index.csv`/`final_report.txt`; checks FAST-LIO2 workspace + `mat_pre.txt`
+  rate, web `/api/status`, Nano power mode, disk/memory/temp.
+- Fixed `$(_state)` command-substitution bug (printed `_state: command not
+  found`); now `${_state}`.
+- SBAS wording: prints `SBAS corrections APPLIED: MSAS detected PRN 129
+  (35 dB-Hz)` or `corrections NOT applied (GPS only); ...` / `NO FIX; ...`.
+- Timestamp section prints host timezone + UTC/local now and for each topic:
+  `header = <UTC> UTC (local <...%z>, epoch <s>)` and whether it matches host
+  UTC.
+- Missing `gps_raw.nmea` no longer emits a shell redirection error in session
+  overview.
+
+## UTC vs IST, and the `age` field
+
+- Nano `/etc/timezone` = `Asia/Kolkata` (IST, +0530); no script sets TZ.
+- All epochs/ROS `header.stamp` values are UTC instants independent of the
+  display timezone. ET: 2026-12-24T05:41Z = 11:11 IST. GPS NMEA UTC times are
+  UTC. `start_record.sh` GPS lines' `age <x> s since last GGA` is
+  `time.time() - latest gps.csv host_receive_s` (seconds since the last GGA
+  sentence arrived; a quality-0 indoor row also resets it).
+- Fixed Python 2.7 `record_session._iso_time()`: `strftime("%z")` returns
+  `+0000` even in IST; now computes offset from `time.timezone`/`time.altzone`/
+  `tm_isdst` and emits e.g. `2026-12-24T13:43:20+0530`.
+
+## SBAS/correction wording in `start_record.sh`
+
+- Startup GPS awk summary and 30 s progress lines now state:
+  `quality 2 (SBAS/DGPS corrections APPLIED): MSAS detected PRN 129
+  (35 dB-Hz)`, `quality 1 (GPS only, corrections NOT applied)`, or
+  `quality 0 (NO FIX); no SBAS satellite detected; corrections not applied`,
+  with `age <x> s since last GGA`.
+- Each completed chunk line includes GPS summary for that chunk's
+  host-time window (uses new `gps_summary()` helper in Python 3 stdlib).
+
+## Email notification of recording links
+
+- New `scripts/send_record_links.py` (Python 3 stdlib `smtplib` only):
+  Gmail SMTP `smtp.gmail.com:587` STARTTLS, fallback 465 SSL; sends Cloudflare
+  URL plus local/same-LAN URLs and session info to each valid recipient.
+- New ignored template `email_credentials`:
+  `sender_email = ""`, `sender_password = ""` (example comments only).
+  Empty/missing sender or password -> no email, exit 0, logged.
+- New `recivers/README.txt`; every regular file in `recivers/` is read; addresses
+  split by newline/comma/space/semicolon, `#` comments ignored, deduped,
+  invalid tokens ignored and counted.
+- `scripts/start_record.sh`: `notify_links_email()` runs from
+  `watch_tunnel_url()` after logging the Cloudflare URL; URL is always printed
+  in terminal first regardless of email outcome. Options/env: `--no-email`,
+  `RECORD_EMAIL=0`, `LIDAR_EMAIL_CREDENTIALS`, `LIDAR_EMAIL_RECIPIENTS_DIR`.
+  Failures never affect recording. `--help` documents all.
+- `.gitignore` ignores `email_credentials`.
+
+## `scripts/record_gps.py` reconnect fix
+
+- Replaced `sock.makefile().readline()` (becomes unusable after socket
+  timeout, caused 26 spurious reconnects on indoor session 10-19-28) with
+  `sock.recv(65536)` + own byte line buffer.
+
+## Verification
+
+- Laptop: `bash -n`, `py_compile` (py2 + py3), unit tests
+  `test_record_report test_record_session test_dsm test_slam_voxel
+  test_eval_dsm test_incremental_live test_status_lag` -> 122 OK.
+- `send_record_links.py`: empty creds skip, no recipients skip, comment/invalid
+  parsing + dedupe + dry-run, unreachable SMTP -> rc 1 and secret never printed.
+- `check_health.sh`: standalone runs on laptop (no ROS) and Nano; live bag
+  replay with ROS master verified topic rates and UTC/local/epoch header lines;
+  synthetic `gps.csv` verified MSAS PRN 129 quality-2 output and stale-age
+  warning; missing `gps_raw.nmea` no longer errors.
+- `start_record.sh --replay` (short bag, laptop): tunnel came up, printed
+  `web UI (Cloudflare): https://....trycloudflare.com` then
+  `email: skipped (sender_email/sender_password empty or missing ...)`.
+  A second longer replay hit pre-existing /Odometry timeout (short/old bag
+  mismatch) before recording; not caused by these edits.
+- Nano: synced files (md5 match for all touched files), `bash -n`,
+  `py_compile`, standalone `check_health.sh` clean execution (expected failures
+  only: sensor disconnected/eth0 down, gpsd no fix, ROS master not running).
+  `record_gps.py` fix and full live recording via `start_record.sh` were not
+  re-run with the physical sensor.
+
+## Pending / notes
+
+- Fill `email_credentials` (Gmail App Password) and place recipient addresses
+  in `recivers/` on the machine that runs `start_record.sh`; otherwise email
+  is skipped (Cloudflare URL still displayed and in `recording.log`).
+- Real SMTP delivery with a live Gmail credential was not tested (no
+  credentials filled); dry-run + failure paths and tunnel hook were tested.
+- Nano `git status` also has pre-existing unrelated `D commANDS` and untracked
+  `commands.md`, `repo.md`; left untouched.

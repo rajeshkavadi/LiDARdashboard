@@ -370,29 +370,34 @@ class GpsRecorder(object):
         log("recording to %s and %s (gpsd %s:%d)" % (
             self.raw_path, self.csv_path, self.host, self.port))
         sock = None
-        reader = None
+        buf = b""
         while not self.stop:
             try:
                 if sock is None:
                     sock = self.connect()
-                    reader = sock.makefile("r", encoding="ascii",
-                                           errors="replace")
+                    buf = b""
                     log("connected to gpsd %s:%d" % (self.host, self.port))
-                line = reader.readline()
-                if line == "":
+                # Read with recv() and keep our own line buffer: a
+                # makefile().readline() stream can become unusable after a
+                # socket.timeout, which caused spurious reconnect storms.
+                chunk = sock.recv(65536)
+                if not chunk:
                     raise OSError("gpsd closed the connection")
-                line = line.strip()
-                if not line:
-                    continue
-                if line.startswith("{"):
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
+                buf += chunk
+                while b"\n" in buf and not self.stop:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line = raw_line.decode("ascii", "replace").strip()
+                    if not line:
                         continue
-                    if isinstance(obj, dict):
-                        self.handle_json(obj)
-                elif line.startswith("$") or line.startswith("!"):
-                    self.handle_nmea(line)
+                    if line.startswith("{"):
+                        try:
+                            obj = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(obj, dict):
+                            self.handle_json(obj)
+                    elif line.startswith("$") or line.startswith("!"):
+                        self.handle_nmea(line)
             except socket.timeout:
                 continue
             except (OSError, IOError, ValueError) as exc:
@@ -401,25 +406,16 @@ class GpsRecorder(object):
                     log("gpsd unavailable (%s); retrying" % err)
                     self.last_error = err
                 try:
-                    if reader is not None:
-                        reader.close()
-                except Exception:
-                    pass
-                try:
                     if sock is not None:
                         sock.close()
                 except Exception:
                     pass
-                sock = reader = None
+                sock = None
+                buf = b""
                 self.reconnects += 1
                 end = time.time() + 1.0
                 while time.time() < end and not self.stop:
                     time.sleep(0.1)
-        try:
-            if reader is not None:
-                reader.close()
-        except Exception:
-            pass
         try:
             if sock is not None:
                 sock.close()

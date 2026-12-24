@@ -9,3 +9,6 @@ __pycache__/
 # Exception: vendor/py2 is a vendored Python 2 wheel (scipy for py2 on a host
 # without python-scipy); its compiled modules ship with the vendored package.
 !vendor/py2/**
+
+# Local email notification credentials (sender_email / app password)
+email_credentials
